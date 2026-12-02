@@ -39,7 +39,8 @@ scoop install sylenix/sylenix-guard
 
 Release binaries for v0.1.1 are on the
 [releases page](https://github.com/ANIMANxd/sylenix-guard/releases). If you
-prefer to build from source, use Go 1.27.4+:
+prefer to build from source, use Go 1.24 or newer (CI and release builds use
+Go 1.27.4 for the patched standard library):
 
 ```bash
 git clone https://github.com/ANIMANxd/sylenix-guard.git
