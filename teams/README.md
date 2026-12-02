@@ -1,8 +1,14 @@
 # Sylenix Teams: minimal policy service and audit collector
 
-`teams/` is the paid-tier policy service and audit collector. It is a separate
-Go package and binary (`bin/sylenix-teams`). The Guard binary gains optional team
-and audit flags; without them its behaviour is unchanged.
+> **Frozen legacy/minimal reference code.** `teams/` is kept for the existing
+> POC and its tests. No new commercial enterprise features are added here under
+> Apache 2.0; the commercial layer lives in the separate private
+> `sylenix-guard-enterprise` repository. See
+> [`docs/OPEN_CORE_BOUNDARY.md`](../docs/OPEN_CORE_BOUNDARY.md).
+
+`teams/` is a minimal in-repo policy service and audit collector. It is a
+separate Go package and binary (`bin/sylenix-teams`). The Guard binary gains
+optional team and audit flags; without them its behaviour is unchanged.
 
 ## Signed policy format
 

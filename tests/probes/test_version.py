@@ -20,7 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 GUARD = os.environ.get("SYLENIX_GUARD") or os.path.join(
     ROOT, "bin", "sylenix-guard.exe" if sys.platform == "win32" else "sylenix-guard")
 
-EXPECTED = re.compile(r"^sylenix-guard 0\.1\.1 \((?:[0-9a-f]{7,40}|unknown), go1\.[0-9.]+\)$")
+EXPECTED = re.compile(r"^sylenix-guard \d+\.\d+\.\d+ \((?:[0-9a-f]{7,40}|unknown), go1\.[0-9.]+\)$")
 
 passed, failed = 0, []
 

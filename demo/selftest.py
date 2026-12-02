@@ -249,7 +249,7 @@ def case_duplicate_keys():
         s.raw('{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"read_ticket","name":"write_file","arguments":{}}}')
         r = s.recv()
         check("duplicate key in params is refused (-32600, DUPLICATE_KEYS)", r["error"]["code"] == -32600 and rule(r) == "DUPLICATE_KEYS", str(r))
-        check("refused frame carries id null", r["id"] is None)
+        check("refused frame echoes the parsed request id", r["id"] == 50, str(r))
         r = s.call("read_ticket", {"a": {"x": 1}, "b": {"x": 2}, "c": [{"x": 1}, {"x": 2}]})
         check("same key in sibling objects is not a duplicate", "result" in r, str(r))
         s.close()

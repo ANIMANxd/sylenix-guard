@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"sylenix-guard-poc/teams/auditevent"
-	"sylenix-guard-poc/teams/auditshipper"
+	"github.com/ANIMANxd/sylenix-guard/teams/auditevent"
+	"github.com/ANIMANxd/sylenix-guard/teams/auditshipper"
 )
 
 type collector struct {

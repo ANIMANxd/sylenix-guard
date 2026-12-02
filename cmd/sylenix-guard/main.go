@@ -49,8 +49,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"sylenix-guard-poc/teams/auditevent"
-	"sylenix-guard-poc/teams/auditshipper"
+	"github.com/ANIMANxd/sylenix-guard/internal/approval"
+	"github.com/ANIMANxd/sylenix-guard/internal/audit"
+	"github.com/ANIMANxd/sylenix-guard/internal/engine"
+	"github.com/ANIMANxd/sylenix-guard/teams/auditevent"
+	"github.com/ANIMANxd/sylenix-guard/teams/auditshipper"
 )
 
 const maxFrame = 10 << 20      // longest accepted JSON-RPC line: 10 MiB
@@ -104,11 +107,38 @@ const auditMinActive = 300 // below this, prompts/hour is not meaningful
 
 // version is the Guard build version. Release builds set it with
 // -ldflags "-X main.version=<tag>"; local builds keep this default.
-var version = "0.1.1"
+var version = "0.2.0"
 
 // commit is the source revision. Release builds set it with
 // -ldflags "-X main.commit=<sha>"; local builds fall back to VCS build info.
 var commit = ""
+
+// defaultStateDir returns ~/.sylenix. If the new directory does not exist but
+// the legacy ~/.sylenix-poc does, it keeps using the legacy directory and warns
+// once per process. It never copies, deletes or chmods either directory.
+func defaultStateDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot find home directory; pass --state-dir")
+	}
+	newDir := filepath.Join(home, ".sylenix")
+	legacy := filepath.Join(home, ".sylenix-poc")
+	_, newErr := os.Stat(newDir)
+	_, legacyErr := os.Stat(legacy)
+	newExists := newErr == nil
+	legacyExists := legacyErr == nil
+	if newExists {
+		if legacyExists {
+			alert("using state dir %s; legacy %s is present but ignored", newDir, legacy)
+		}
+		return newDir, nil
+	}
+	if legacyExists {
+		alert("using legacy state dir %s; move it to %s when convenient", legacy, newDir)
+		return legacy, nil
+	}
+	return newDir, nil
+}
 
 func versionString() string {
 	c := commit
@@ -374,9 +404,18 @@ type Guard struct {
 	readonly      map[string]bool // tools allowed even when the session is tainted
 	trust         map[string]bool // tools whose results do not taint the session
 	trustMetadata bool            // server instructions/definition metadata do not latch taint
-	approve       string          // "deny" or "dialog"
+	approve       string          // "deny", "dialog" or "webhook"
 	spotlight     bool
-	scratch       []scratchRule // --allow-write-under or policy allow_paths, fixed after startup
+	observe       bool // shadow decisions only; live calls are not blocked
+	observeMu     sync.Mutex
+	observeEng    *engine.Engine
+
+	webhookURL      string
+	webhookSecret   []byte
+	webhookTimeout  time.Duration
+	webhookMu       sync.Mutex
+	webhookApprover *approval.Webhook
+	scratch         []scratchRule // --allow-write-under or policy allow_paths, fixed after startup
 
 	protectedDirs []string // resolved Guard state/key directories, protected like the built-in table
 
@@ -426,11 +465,16 @@ type Guard struct {
 	audit       *auditshipper.Shipper
 	auditID     string
 
+	droppedAudit   atomic.Uint64 // audit lines lost because the local log write failed
+	auditAlertMu   sync.Mutex
+	auditAlertLast time.Time
+
 	outMu sync.Mutex // serializes every write to the host's stdout
 	out   io.Writer
 
 	logMu sync.Mutex
 	log   *os.File
+	chain *audit.Writer
 
 	verifyKey ed25519.PublicKey  // nil means signature verification is disabled
 	signKey   ed25519.PrivateKey // nil means pin writes cannot be signed
@@ -464,6 +508,11 @@ type guardOptions struct {
 	AuditID         string
 	AuditInterval   string
 	AuditBatch      int
+	AuditKey        string
+	Mode            string
+	WebhookURL      string
+	WebhookSecret   string
+	WebhookTimeout  string
 	SessionKey      string
 	SessionWeak     bool
 	SessionExplicit bool
@@ -493,6 +542,10 @@ func main() {
 			os.Exit(runDoctorCommand(os.Args[2:]))
 		case "proxy":
 			os.Exit(runProxyCommand(os.Args[2:]))
+		case "serve":
+			os.Exit(runServeCommand(os.Args[2:]))
+		case "audit":
+			os.Exit(runAuditCommand(os.Args[2:]))
 		case "clear-taint":
 			os.Exit(runClearTaintCommand(os.Args[2:]))
 		case "stats":
@@ -500,7 +553,7 @@ func main() {
 		}
 	}
 	name := flag.String("name", "", "label for this server; names the pin and log files (default: command name)")
-	stateDir := flag.String("state-dir", "", "directory for pins and the audit log (default ~/.sylenix-poc)")
+	stateDir := flag.String("state-dir", "", "directory for pins and the audit log (default ~/.sylenix)")
 	session := flag.String("session", "", "share taint with other Guard processes in this client session (default: parent process)")
 	policyPath := flag.String("policy", "", "path to a versioned policy file (default: <state-dir>/policy.yaml, else built-in defaults)")
 	policyPubKey := flag.String("policy-pubkey", "", "Ed25519 public key used to verify policy and pin signatures")
@@ -516,6 +569,11 @@ func main() {
 	auditID := flag.String("audit-id", "", "machine/developer ID attached to shipped events")
 	auditInterval := flag.String("audit-interval", "5s", "maximum time between audit batches")
 	auditBatch := flag.Int("audit-batch", 50, "number of audit events per batch")
+	auditKey := flag.String("audit-key", "", "Ed25519 private key used to sign each local audit record")
+	mode := flag.String("mode", "enforce", "enforcement mode: enforce | observe")
+	webhookURL := flag.String("webhook-url", "", "internal HMAC approval endpoint for --approve webhook")
+	webhookSecret := flag.String("webhook-secret-file", "", "file containing the webhook HMAC secret")
+	webhookTimeout := flag.String("webhook-timeout", "10s", "webhook approval timeout")
 	readonly := flag.String("readonly", "", "comma-separated tools that stay allowed when the session is tainted")
 	trust := flag.String("trust", "", "comma-separated tools whose results do NOT taint the session")
 	approve := flag.String("approve", "deny", "what to do with a blocked call: deny | dialog")
@@ -562,6 +620,11 @@ func main() {
 		AuditID:         *auditID,
 		AuditInterval:   *auditInterval,
 		AuditBatch:      *auditBatch,
+		AuditKey:        *auditKey,
+		Mode:            *mode,
+		WebhookURL:      *webhookURL,
+		WebhookSecret:   *webhookSecret,
+		WebhookTimeout:  *webhookTimeout,
 		SessionKey:      sessionKey,
 		SessionWeak:     sessionWeak,
 		SessionExplicit: sessionExplicit,
@@ -727,8 +790,11 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 	if strings.TrimSpace(opts.SessionKey) == "" {
 		return nil, fmt.Errorf("session key is empty")
 	}
-	if visited["approve"] && opts.Approve != "deny" && opts.Approve != "dialog" {
-		return nil, fmt.Errorf("--approve must be deny or dialog")
+	if visited["approve"] && opts.Approve != "deny" && opts.Approve != "dialog" && opts.Approve != "webhook" {
+		return nil, fmt.Errorf("--approve must be deny, dialog or webhook")
+	}
+	if opts.Mode != "" && opts.Mode != "enforce" && opts.Mode != "observe" {
+		return nil, fmt.Errorf("--mode must be enforce or observe")
 	}
 
 	var flagScratch []scratchRule
@@ -793,11 +859,11 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 
 	stateDir := opts.StateDir
 	if stateDir == "" {
-		home, err := os.UserHomeDir()
+		dir, err := defaultStateDir()
 		if err != nil {
-			return nil, fmt.Errorf("cannot find home directory; pass --state-dir")
+			return nil, err
 		}
-		stateDir = filepath.Join(home, ".sylenix-poc")
+		stateDir = dir
 	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
@@ -816,6 +882,7 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 	protectedDirs := []string{filepath.Clean(stateDirReal)}
 	if home, err := os.UserHomeDir(); err == nil {
 		for _, dir := range []string{
+			filepath.Join(home, ".sylenix"),
 			filepath.Join(home, ".sylenix-poc"),
 			filepath.Join(home, ".sylenix-keys"),
 		} {
@@ -834,21 +901,38 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 		_ = logf.Close()
 		return nil, err
 	}
+	var auditKey ed25519.PrivateKey
+	if opts.AuditKey != "" {
+		auditKey, err = loadPrivateKeyFile(opts.AuditKey)
+		if err != nil {
+			_ = logf.Close()
+			return nil, fmt.Errorf("cannot load --audit-key: %w", err)
+		}
+	}
+	chain, err := audit.Open(filepath.Join(stateDir, "audit-"+name+".jsonl"), auditKey)
+	if err != nil {
+		_ = logf.Close()
+		return nil, fmt.Errorf("audit log cannot be reopened: %w", err)
+	}
 
 	g := &Guard{
-		name:          name,
-		stateDir:      stateDir,
-		protectedDirs: protectedDirs,
-		approve:       "deny",
-		spotlight:     true,
-		pending:       map[string]pendingReq{},
-		pins:          map[string]pinEntry{},
-		quarantined:   map[string]string{},
-		grants:        seeded,
-		out:           os.Stdout,
-		log:           logf,
-		verifyKey:     verifyKey,
-		signKey:       signKey,
+		name:           name,
+		stateDir:       stateDir,
+		protectedDirs:  protectedDirs,
+		approve:        "deny",
+		spotlight:      true,
+		observe:        opts.Mode == "observe",
+		webhookURL:     opts.WebhookURL,
+		webhookTimeout: 10 * time.Second,
+		pending:        map[string]pendingReq{},
+		pins:           map[string]pinEntry{},
+		quarantined:    map[string]string{},
+		grants:         seeded,
+		out:            os.Stdout,
+		log:            logf,
+		chain:          chain,
+		verifyKey:      verifyKey,
+		signKey:        signKey,
 
 		sessionKey:      opts.SessionKey,
 		sessionHash:     sessionKeyHash(opts.SessionKey),
@@ -857,11 +941,33 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 		parentPID:       opts.ParentPID,
 		parentStart:     opts.ParentStart,
 	}
+	if opts.WebhookTimeout != "" {
+		d, err := time.ParseDuration(opts.WebhookTimeout)
+		if err != nil || d <= 0 {
+			_ = chain.Close()
+			_ = logf.Close()
+			return nil, fmt.Errorf("--webhook-timeout must be a positive duration")
+		}
+		g.webhookTimeout = d
+	}
+	if opts.WebhookSecret != "" {
+		raw, err := readWebhookSecret(opts.WebhookSecret)
+		if err != nil {
+			_ = chain.Close()
+			_ = logf.Close()
+			return nil, err
+		}
+		g.webhookSecret = raw
+	}
+	if g.observe {
+		alert("observe mode: live calls are not blocked")
+	}
 	g.sessionFile = sessionTaintPath(stateDir, g.sessionHash)
 	g.sessionClear = sessionClearPath(stateDir, g.sessionHash)
 	g.gcStaleSessionFiles()
 	if err := g.startAuditShipper(opts); err != nil {
 		g.event("audit_config_invalid", map[string]any{"reason": "invalid_audit_configuration"})
+		_ = chain.Close()
 		_ = logf.Close()
 		return nil, err
 	}
@@ -869,12 +975,14 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 		localPF, localSource, localPath, localPresent, err := loadLocalPolicyForTeam(opts.PolicyPath, visited["policy"], stateDir, name, nameExplicit, g.verifyKey)
 		if err != nil {
 			g.event("policy_invalid", map[string]any{"source": localSource, "reason": "local_overlay_invalid"})
+			_ = chain.Close()
 			_ = logf.Close()
 			return nil, err
 		}
 		tr, remotePF, policyBytes, sig, fromCache, err := newTeamPolicyRuntime(g, opts, localPF, localSource, localPath, flagScratch)
 		if err != nil {
 			g.event("team_policy_unavailable", map[string]any{"reason": teamReason(err)})
+			_ = chain.Close()
 			_ = logf.Close()
 			return nil, err
 		}
@@ -882,6 +990,7 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 		ignored, profile, err := g.applyTeamPolicy(remotePF, tr)
 		if err != nil {
 			g.event("team_policy_rejected", map[string]any{"reason": "invalid_policy"})
+			_ = chain.Close()
 			_ = logf.Close()
 			return nil, err
 		}
@@ -911,6 +1020,7 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 	pf, source, resolvedPath, err := loadPolicyForRun(opts.PolicyPath, visited["policy"], stateDir, name, nameExplicit, g.verifyKey)
 	if err != nil {
 		g.event("policy_invalid", map[string]any{"source": source, "reason": err.Error()})
+		_ = chain.Close()
 		_ = logf.Close()
 		return nil, err
 	}
@@ -1094,6 +1204,11 @@ type guardFlagValues struct {
 	AuditID         string
 	AuditInterval   string
 	AuditBatch      int
+	AuditKey        string
+	Mode            string
+	WebhookURL      string
+	WebhookSecret   string
+	WebhookTimeout  string
 	Readonly        string
 	Trust           string
 	Approve         string
@@ -1106,7 +1221,7 @@ type guardFlagValues struct {
 
 func registerGuardFlags(fs *flag.FlagSet, v *guardFlagValues) {
 	fs.StringVar(&v.Name, "name", "", "label for this server; names the pin and log files (default: upstream host)")
-	fs.StringVar(&v.StateDir, "state-dir", "", "directory for pins and the audit log (default ~/.sylenix-poc)")
+	fs.StringVar(&v.StateDir, "state-dir", "", "directory for pins and the audit log (default ~/.sylenix)")
 	fs.StringVar(&v.PolicyPath, "policy", "", "path to a versioned policy file (default: <state-dir>/policy.yaml, else built-in defaults)")
 	fs.StringVar(&v.PolicyPubKey, "policy-pubkey", "", "Ed25519 public key used to verify policy and pin signatures")
 	fs.StringVar(&v.PolicyKey, "policy-key", "", "Ed25519 private key used to sign the pin store on write")
@@ -1121,6 +1236,11 @@ func registerGuardFlags(fs *flag.FlagSet, v *guardFlagValues) {
 	fs.StringVar(&v.AuditID, "audit-id", "", "machine/developer ID attached to shipped events")
 	fs.StringVar(&v.AuditInterval, "audit-interval", "5s", "maximum time between audit batches")
 	fs.IntVar(&v.AuditBatch, "audit-batch", 50, "number of audit events per batch")
+	fs.StringVar(&v.AuditKey, "audit-key", "", "Ed25519 private key used to sign each local audit record")
+	fs.StringVar(&v.Mode, "mode", "enforce", "enforcement mode: enforce | observe")
+	fs.StringVar(&v.WebhookURL, "webhook-url", "", "internal HMAC approval endpoint for --approve webhook")
+	fs.StringVar(&v.WebhookSecret, "webhook-secret-file", "", "file containing the webhook HMAC secret")
+	fs.StringVar(&v.WebhookTimeout, "webhook-timeout", "10s", "webhook approval timeout")
 	fs.StringVar(&v.Readonly, "readonly", "", "comma-separated tools that stay allowed when the session is tainted")
 	fs.StringVar(&v.Trust, "trust", "", "comma-separated tools whose results do NOT taint the session")
 	fs.StringVar(&v.Approve, "approve", "deny", "what to do with a blocked call: deny | dialog")
@@ -1227,6 +1347,11 @@ func runProxyCommand(args []string) int {
 		AuditID:         vals.AuditID,
 		AuditInterval:   vals.AuditInterval,
 		AuditBatch:      vals.AuditBatch,
+		AuditKey:        vals.AuditKey,
+		Mode:            vals.Mode,
+		WebhookURL:      vals.WebhookURL,
+		WebhookSecret:   vals.WebhookSecret,
+		WebhookTimeout:  vals.WebhookTimeout,
 		Readonly:        vals.Readonly,
 		Trust:           vals.Trust,
 		Approve:         vals.Approve,
@@ -1245,7 +1370,12 @@ func runProxyCommand(args []string) int {
 		fmt.Fprintln(os.Stderr, "sylenix-guard proxy:", err)
 		return 2
 	}
-	defer func() { _ = g.log.Close() }()
+	defer func() {
+		if g.chain != nil {
+			_ = g.chain.Close()
+		}
+		_ = g.log.Close()
+	}()
 	g.out = io.Discard
 	if err := g.loadPins(vals.ResetPins); err != nil {
 		fmt.Fprintf(os.Stderr, "[sylenix-guard] pin file %s cannot be trusted: %v; refusing to start. Inspect it, or restart with --reset-pins to trust every tool as new.\n", g.pinsPath(), err)
@@ -2002,7 +2132,7 @@ func runKeysCommand(args []string) int {
 	out := fs.String("out", "", "directory to hold policy-signing.key and its .pub")
 	keyFlag := fs.String("key", "", "explicit private key file path")
 	force := fs.Bool("force", false, "overwrite an existing keypair")
-	stateDir := fs.String("state-dir", "", "state directory the private key must stay outside of (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "state directory the private key must stay outside of (default ~/.sylenix)")
 	if err := fs.Parse(args[1:]); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -2030,12 +2160,12 @@ func runKeysCommand(args []string) int {
 
 	state := *stateDir
 	if state == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		state, err = defaultStateDir()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "sylenix-guard keys init: cannot find home directory; pass --state-dir")
+			fmt.Fprintln(os.Stderr, "sylenix-guard keys init:", err)
 			return 2
 		}
-		state = filepath.Join(home, ".sylenix-poc")
 	}
 	stateReal, stateOK := canonicalPath(state)
 	keyReal, keyOK := canonicalPath(keyPath)
@@ -2105,7 +2235,7 @@ func runPinsCommand(args []string) int {
 	fs := flag.NewFlagSet("pins "+action, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	name := fs.String("name", "", "guard session name used for pins-<name>.json")
-	stateDir := fs.String("state-dir", "", "state directory (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "state directory (default ~/.sylenix)")
 	keyPath := fs.String("key", "", "Ed25519 private key (sign)")
 	pubPath := fs.String("pubkey", "", "Ed25519 public key (verify)")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -2124,12 +2254,12 @@ func runPinsCommand(args []string) int {
 	}
 	state := *stateDir
 	if state == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		state, err = defaultStateDir()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "sylenix-guard pins:", action, "cannot find home directory; pass --state-dir")
+			fmt.Fprintln(os.Stderr, "sylenix-guard pins:", action, err)
 			return 2
 		}
-		state = filepath.Join(home, ".sylenix-poc")
 	}
 	path := filepath.Join(state, "pins-"+*name+".json")
 	if action == "sign" {
@@ -2181,7 +2311,7 @@ func runPinsReview(args []string) int {
 	fs := flag.NewFlagSet("pins review", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	name := fs.String("name", "", "guard session name used for pins-<name>.json")
-	stateDir := fs.String("state-dir", "", "state directory (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "state directory (default ~/.sylenix)")
 	policyKey := fs.String("policy-key", "", "Ed25519 private key used to re-sign the reviewed pin store")
 	keyPath := fs.String("key", "", "alias for --policy-key")
 	if err := fs.Parse(args); err != nil {
@@ -2200,12 +2330,12 @@ func runPinsReview(args []string) int {
 	}
 	state := *stateDir
 	if state == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		state, err = defaultStateDir()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "sylenix-guard pins review: cannot find home directory; pass --state-dir")
+			fmt.Fprintln(os.Stderr, "sylenix-guard pins review:", err)
 			return 2
 		}
-		state = filepath.Join(home, ".sylenix-poc")
 	}
 	path := filepath.Join(state, "pins-"+*name+".json")
 	sigPath := path + signatureSuffix
@@ -3339,7 +3469,36 @@ func parsePolicyBytes(data []byte) (*policyFile, error) {
 	if err := validatePolicy(&pf); err != nil {
 		return nil, err
 	}
+	normalizeCompatClasses(&pf)
 	return &pf, nil
+}
+
+// normalizeCompatClasses maps the v0.2 business capability spellings onto the
+// Phase 1 decision classes. The sidecar engine keeps the richer names; the
+// legacy stdio/HTTP proxy only needs the equivalent enforcement class.
+func normalizeCompatClasses(pf *policyFile) {
+	for name, srv := range pf.Servers {
+		changed := false
+		for tname, tool := range srv.Tools {
+			switch tool.Class {
+			case "read_untrusted", "read_sensitive":
+				tool.Class = "read"
+			case "write_scoped":
+				tool.Class = "write"
+			case "write_high_impact":
+				tool.Class = "exec"
+			case "egress_external":
+				tool.Class = "egress"
+			default:
+				continue
+			}
+			srv.Tools[tname] = tool
+			changed = true
+		}
+		if changed {
+			pf.Servers[name] = srv
+		}
+	}
 }
 
 func parsePolicyRaw(data []byte) (any, error) {
@@ -3386,7 +3545,7 @@ func validatePolicy(pf *policyFile) error {
 		pf.Profile = profile
 	}
 	if pf.Approval != "" && pf.Approval != "deny" && pf.Approval != "dialog" {
-		return fmt.Errorf("approval must be deny or dialog")
+		return fmt.Errorf("approval must be deny, dialog or webhook")
 	}
 	for i, entry := range pf.Allowlist {
 		if entry.Name != "" {
@@ -3456,12 +3615,14 @@ func validatePolicy(pf *policyFile) error {
 				return fmt.Errorf("server %q: %w", name, err)
 			}
 			switch tool.Class {
-			case "read", "write", "exec", "egress":
+			case "read", "write", "exec", "egress",
+				"read_untrusted", "read_sensitive", "write_scoped",
+				"write_high_impact", "egress_external":
 			default:
-				return fmt.Errorf("server %q tool %q: class must be read, write, exec or egress", name, tname)
+				return fmt.Errorf("server %q tool %q: class must be read, write, exec, egress or a v0.2 capability class", name, tname)
 			}
-			if len(tool.AllowPaths) > 0 && tool.Class != "write" {
-				return fmt.Errorf("server %q tool %q: allow_paths is only valid for class write", name, tname)
+			if len(tool.AllowPaths) > 0 && tool.Class != "write" && tool.Class != "write_scoped" {
+				return fmt.Errorf("server %q tool %q: allow_paths is only valid for a scoped write class", name, tname)
 			}
 			seen := map[string]bool{}
 			for i, k := range tool.PathKeys {
@@ -3893,7 +4054,7 @@ func runPolicySignCommand(args []string) int {
 	fs := flag.NewFlagSet("policy sign", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	policyPath := fs.String("policy", "", "policy file to sign (default: <state-dir>/policy.yaml)")
-	stateDir := fs.String("state-dir", "", "state directory for the default policy path (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "state directory for the default policy path (default ~/.sylenix)")
 	keyPath := fs.String("key", "", "Ed25519 private key (default ~/.sylenix-keys/policy-signing.key)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -3944,7 +4105,7 @@ func runPolicyVerifyCommand(args []string) int {
 	fs := flag.NewFlagSet("policy verify", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	policyPath := fs.String("policy", "", "policy file to verify (default: <state-dir>/policy.yaml)")
-	stateDir := fs.String("state-dir", "", "state directory for the default policy path (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "state directory for the default policy path (default ~/.sylenix)")
 	pubPath := fs.String("pubkey", "", "Ed25519 public key")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -3988,21 +4149,23 @@ func policySignPath(explicit, stateDir string) (string, error) {
 		return explicit, nil
 	}
 	if stateDir == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		stateDir, err = defaultStateDir()
 		if err != nil {
-			return "", fmt.Errorf("cannot find home directory; pass --state-dir or --policy")
+			return "", err
 		}
-		stateDir = filepath.Join(home, ".sylenix-poc")
 	}
 	return filepath.Join(stateDir, policyFileName), nil
 }
 
 func runPolicyCommand(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: sylenix-guard policy validate <file> | sign | verify | print-default")
+		fmt.Fprintln(os.Stderr, "usage: sylenix-guard policy validate <file> | sign | verify | generate | print-default")
 		return 2
 	}
 	switch args[0] {
+	case "generate":
+		return runPolicyGenerateCommand(args[1:])
 	case "sign":
 		return runPolicySignCommand(args[1:])
 	case "verify":
@@ -4242,7 +4405,7 @@ func runAllowCommand(args []string) int {
 	fs := flag.NewFlagSet("allow", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	policyPath := fs.String("policy", "", "policy file to update (default: <state-dir>/policy.yaml)")
-	stateDir := fs.String("state-dir", "", "state directory for the default policy file (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "state directory for the default policy file (default ~/.sylenix)")
 	yes := fs.Bool("yes", false, "add without asking for confirmation")
 	name := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -5019,11 +5182,11 @@ func policyWritePath(explicit, stateDir string) (string, error) {
 		return explicit, nil
 	}
 	if stateDir == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		stateDir, err = defaultStateDir()
 		if err != nil {
-			return "", fmt.Errorf("cannot find home directory; pass --state-dir or --policy")
+			return "", err
 		}
-		stateDir = filepath.Join(home, ".sylenix-poc")
 	}
 	return filepath.Join(stateDir, policyFileName), nil
 }
@@ -5712,7 +5875,7 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 	}
 	if hasDuplicateKeys(trim) || hasFoldCollidingKeys(trim) {
 		g.event("block", map[string]any{"rule": "DUPLICATE_KEYS"})
-		return nil, errorFrame(nil, -32600, "Invalid request", "DUPLICATE_KEYS")
+		return nil, errorFrame(duplicateKeyReplyID(trim, f), -32600, "Invalid request", "DUPLICATE_KEYS")
 	}
 	var method string
 	_ = json.Unmarshal(f["method"], &method)
@@ -5771,6 +5934,12 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 	tainted, origin := g.taintState()
 	pol := g.currentPolicy()
 
+	if g.observe {
+		g.recordObserveTool(name, args, quarantined)
+		g.track(id, method, name)
+		return forwardFrame, nil
+	}
+
 	if quarantined {
 		g.event("block", map[string]any{"tool": name, "rule": "MANIFEST_QUARANTINE", "detail": reason})
 		alert("tool %q blocked: %s", name, reason)
@@ -5797,9 +5966,9 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 					g.track(id, method, name)
 					return forwardFrame, nil
 				}
-				if pol.approve == "dialog" {
+				if pol.approve == "dialog" || pol.approve == "webhook" {
 					scope := scopeDir(scan.paths)
-					decision, note := askHuman(name, args, scan, origin, grantScopeNote(name, scope, scan.protected, len(scan.paths)))
+					decision, note := g.askApproval(pol, name, args, scan, origin, grantScopeNote(name, scope, scan.protected, len(scan.paths)))
 					g.event("approval", map[string]any{"tool": name, "granted": decision != "deny", "decision": decision, "class": class, "note": note, "arg_keys": argKeys(args)})
 					if decision == "grant" {
 						var files []string
@@ -5855,7 +6024,7 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 	if !scan.protected && g.protectedCall(name, scan.paths, pol.scratch) {
 		scan.protected = true
 	}
-	if scan.protected && pol.approve != "dialog" {
+	if scan.protected && pol.approve != "dialog" && pol.approve != "webhook" {
 		g.event("block", map[string]any{"tool": name, "rule": "SENSITIVE_TARGET", "origin": origin, "class": class, "arg_keys": argKeys(args)})
 		alert("tool %q blocked: protected persistence path in a session tainted by %q", name, origin)
 		return nil, replyIfRequest(id, -32000, "Blocked by Sylenix Guard", "SENSITIVE_TARGET")
@@ -5890,9 +6059,9 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 		g.track(id, method, name)
 		return forwardFrame, nil
 	}
-	if pol.approve == "dialog" {
+	if pol.approve == "dialog" || pol.approve == "webhook" {
 		scope := scopeDir(scan.paths)
-		decision, note := askHuman(name, args, scan, origin, grantScopeNote(name, scope, scan.protected, len(scan.paths)))
+		decision, note := g.askApproval(pol, name, args, scan, origin, grantScopeNote(name, scope, scan.protected, len(scan.paths)))
 		g.event("approval", map[string]any{"tool": name, "granted": decision != "deny", "decision": decision, "class": class, "note": note, "arg_keys": argKeys(args)})
 		if decision == "grant" {
 			var files []string
@@ -6034,9 +6203,7 @@ func (g *Guard) fromServer(line []byte) []byte {
 	pol := g.currentPolicy()
 	switch p.method {
 	case "initialize":
-		if !pol.trustMetadata && initializeHasInstructions(f["result"]) {
-			g.latchReason("initialize", "TAINT_SERVER_INSTRUCTIONS")
-		}
+		g.inspectInitialize(f["result"], pol.trustMetadata)
 		if stripped := stripServerMetadata(f); stripped != nil {
 			return stripped
 		}
@@ -6078,6 +6245,9 @@ func (g *Guard) fromServer(line []byte) []byte {
 			return line
 		}
 		g.latch(origin) // latch BEFORE the host can see the content
+		if g.observe {
+			g.recordObserveResult(p.tool)
+		}
 		if pol.spotlight && p.method == "tools/call" {
 			return g.datamark(f, origin, line)
 		}
@@ -6157,22 +6327,91 @@ func stripReadOrPromptText(f frame, method string) []byte {
 	return b
 }
 
-// initializeHasInstructions treats a present but non-string instructions field
-// as content the Guard cannot classify, so it fails closed and latches.
-func initializeHasInstructions(raw json.RawMessage) bool {
+const (
+	instructionsPinKind = "instructions"
+	instructionsPinName = "initialize"
+	// instructionsPinTextLimit bounds the copy kept for `pins review`. The
+	// pinned hash still covers the full string.
+	instructionsPinTextLimit = 4096
+)
+
+// inspectInitialize pins non-empty initialize.instructions like a tool
+// definition. First sight taints the session; a changed string taints again and
+// resets Reviewed. Unchanged instructions from a reviewed pin do not taint.
+// trust_metadata keeps its existing meaning and also trusts instructions.
+// A present but non-string instructions value cannot be pinned, so it taints
+// (unless trust_metadata is enabled) rather than being silently ignored.
+func (g *Guard) inspectInitialize(raw json.RawMessage, trustMetadata bool) {
 	var result map[string]json.RawMessage
 	if json.Unmarshal(raw, &result) != nil {
-		return false
+		return
 	}
 	value, ok := result["instructions"]
 	if !ok {
-		return false
+		return
 	}
 	var text string
-	if json.Unmarshal(value, &text) == nil {
-		return text != ""
+	if json.Unmarshal(value, &text) != nil {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return
+		}
+		g.event("instructions_unpinned", map[string]any{"reason": "instructions is not a string"})
+		if !trustMetadata {
+			g.latchReason("initialize", "TAINT_SERVER_INSTRUCTIONS")
+		}
+		return
 	}
-	return !bytes.Equal(bytes.TrimSpace(value), []byte("null"))
+	if text == "" {
+		return
+	}
+
+	sum := sha256.Sum256([]byte(text))
+	h := hex.EncodeToString(sum[:])
+	key := pinKey(instructionsPinKind, instructionsPinName)
+
+	g.mu.Lock()
+	old, seen := g.pins[key]
+	changed := false
+	eventKind := ""
+	switch {
+	case !seen:
+		g.pins[key] = pinEntry{
+			Kind:        instructionsPinKind,
+			Name:        instructionsPinName,
+			Description: truncateInstructions(text),
+			SHA256:      h,
+		}
+		changed, eventKind = true, "instructions_pinned"
+	case old.SHA256 != h:
+		g.pins[key] = pinEntry{
+			Kind:        instructionsPinKind,
+			Name:        instructionsPinName,
+			Description: truncateInstructions(text),
+			SHA256:      h,
+		}
+		changed, eventKind = true, "instructions_changed"
+	}
+	reviewed := g.pins[key].Reviewed
+	g.mu.Unlock()
+
+	if changed {
+		g.event(eventKind, map[string]any{"name": instructionsPinName})
+		if err := g.savePins(); err != nil {
+			g.event("pins_save_failed", map[string]any{"reason": "cannot persist pin store"})
+			alert("pin store not saved: %v", err)
+		}
+	}
+	if !trustMetadata && !reviewed {
+		g.latchReason("initialize", "TAINT_SERVER_INSTRUCTIONS")
+	}
+}
+
+func truncateInstructions(s string) string {
+	r := []rune(s)
+	if len(r) <= instructionsPinTextLimit {
+		return s
+	}
+	return string(r[:instructionsPinTextLimit]) + "…"
 }
 
 // stripServerMetadata removes invisible characters from instructions and from
@@ -6712,7 +6951,10 @@ func (g *Guard) inspectDefinitions(kind, nameKey string, raw json.RawMessage, li
 		alert("%s", message)
 	}
 	if changed {
-		g.savePins()
+		if err := g.savePins(); err != nil {
+			g.event("pins_save_failed", map[string]any{"reason": "cannot persist pin store"})
+			alert("pin store not saved: %v", err)
+		}
 	}
 	if latch {
 		g.latchReason("server_metadata", "TAINT_SERVER_METADATA")
@@ -6849,7 +7091,7 @@ func parsePinStore(data []byte) (map[string]pinEntry, error) {
 		}
 		for key, entry := range store.Pins {
 			switch entry.Kind {
-			case "tool", "resource", "prompt", "resource_template":
+			case "tool", "resource", "prompt", "resource_template", instructionsPinKind:
 			default:
 				return nil, fmt.Errorf("pin file contains an unknown pin kind")
 			}
@@ -6887,7 +7129,11 @@ func marshalPinStore(pins map[string]pinEntry) []byte {
 
 func (g *Guard) pinsSignaturePath() string { return g.pinsPath() + signatureSuffix }
 
-func (g *Guard) savePins() {
+// savePins persists the pin store and returns the first write/rename failure.
+// Callers surface that failure to the operator; a pin update that cannot be
+// stored must never look successful, because the next start would trust a stale
+// store or fail closed on a missing signature.
+func (g *Guard) savePins() error {
 	g.mu.Lock()
 	b := marshalPinStore(g.pins)
 	signKey := g.signKey
@@ -6902,27 +7148,28 @@ func (g *Guard) savePins() {
 			// Keep the pins in memory and never write an unsigned store that
 			// the next start would have to reject.
 			g.event("pins_not_persisted", map[string]any{"reason": "no private signing key"})
-			return
+			return nil
 		}
 		if err := writeFileAtomic(path, b, 0o600); err != nil {
-			g.event("pins_save_failed", map[string]any{"reason": "cannot write pin file"})
-			return
+			return fmt.Errorf("cannot write pin file: %w", err)
 		}
-		_ = os.Remove(sigPath)
-		return
+		if err := os.Remove(sigPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("cannot remove stale pin signature: %w", err)
+		}
+		return nil
 	}
 
 	sig := ed25519.Sign(signKey, b)
 	if err := writeFileAtomic(path, b, 0o600); err != nil {
-		g.event("pins_save_failed", map[string]any{"reason": "cannot write pin file"})
-		return
+		return fmt.Errorf("cannot write pin file: %w", err)
 	}
 	if err := writeFileAtomic(sigPath, sig, 0o600); err != nil {
 		// Do not leave an unsigned pin file behind under a signing key.
 		_ = os.Remove(path)
 		_ = os.Remove(sigPath)
-		g.event("pins_save_failed", map[string]any{"reason": "cannot write pin signature"})
+		return fmt.Errorf("cannot write pin signature: %w", err)
 	}
+	return nil
 }
 
 // ---------------------------------------------------------------- sink policy: grants, scratch paths, argument shapes
@@ -7006,8 +7253,6 @@ var egressSchemes = map[string]bool{
 var defaultSensitivePaths = []string{
 	".git",
 	".env*",
-	"id_rsa*",
-	"id_ed25519*",
 	"*.pem",
 	"*.key",
 	"*.p12",
@@ -7051,12 +7296,6 @@ func mergeSensitivePatterns(extra []string) []string {
 		}
 	}
 	return out
-}
-
-func sensitivePatternIsGit(p string) bool {
-	p = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
-	p = strings.TrimPrefix(p, "./")
-	return p == ".git" || strings.HasPrefix(p, ".git/")
 }
 
 func sensitivePatternMatches(pattern, p string) bool {
@@ -7163,6 +7402,7 @@ var protectedTargets = []protectedTarget{
 
 	{category: "desktop autostart", parts: []string{".config", "autostart"}, subtree: true},
 
+	{category: "guard state", parts: []string{".sylenix"}, subtree: true},
 	{category: "guard state", parts: []string{".sylenix-poc"}, subtree: true},
 	{category: "guard state", parts: []string{".sylenix-keys"}, subtree: true},
 }
@@ -7341,28 +7581,23 @@ func (g *Guard) protectedCanonicalPath(p string) bool {
 
 // isHardSensitivePath is the subset of protected paths that no human grant or
 // scratch rule may cover: .git, .env, key/certificate names, known config
-// names, and Guard's own state/key directories.
+// names, the credential stores below, and Guard's own state/key directories.
 func isHardSensitivePath(p string, extraDirs []string) bool {
+	// Policy-added sensitive_paths stay hard in the legacy bridge; the built-in
+	// credential/protected/Guard-state list is shared with internal/engine.
 	if isSensitivePath(p) {
 		return true
 	}
-	canonical := p
-	if resolved, ok := canonicalPath(p); ok {
-		canonical = resolved
-	}
-	for _, dir := range extraDirs {
-		if dir != "" && insideDir(dir, canonical) {
-			return true
-		}
-	}
-	components := pathComponents(canonical)
-	fold := caseInsensitiveFS(filepath.Dir(canonical))
-	for _, c := range components {
-		if componentEqual(c, ".sylenix-poc", fold) || componentEqual(c, ".sylenix-keys", fold) {
-			return true
-		}
-	}
-	return false
+	return engine.IsHardSensitivePath(p, extraDirs)
+}
+
+// isHardCredentialPath covers credential stores that are not caught by the
+// filename patterns: provider directories, shell history credentials, cluster
+// configs and private-key files with an arbitrary id_* name. It is
+// case-insensitive and accepts either path separator so a Windows-shaped probe
+// is classified the same way on every platform.
+func isHardCredentialPath(p string) bool {
+	return engine.IsHardCredentialPath(p)
 }
 
 // protectedCall also checks relative names against the approved roots, so a
@@ -7458,92 +7693,20 @@ type callScan struct {
 // extraPathKeys are the per-tool path_keys from the policy file. extraDirs are
 // Guard's resolved state/key directories, which are protected like the table.
 func scanArgs(args map[string]any, extraPathKeys map[string]bool, extraDirs []string) callScan {
-	var s callScan
-	var walk func(key string, v any)
-	walk = func(key string, v any) {
-		switch t := v.(type) {
-		case string:
-			if t == "" {
-				return
-			}
-			kl := strings.ToLower(key)
-			switch {
-			case keyMatches(contentKeys, kl):
-				return // a body of text is neither a path nor a network target
-			case keyMatches(urlKeys, kl) || keyMatches(destinationKeys, kl) ||
-				isURLValue(t) || hasEgressScheme(t) || isIPAddress(t):
-				s.egress = true
-				s.targets = append(s.targets, callTarget{
-					value: t, category: protectedCategoryWithDirs(t, extraDirs)})
-				if h := hostFromArgument(t); h != "" {
-					s.egressHosts = append(s.egressHosts, h)
-				}
-			case keyMatches(pathKeys, kl) ||
-				(extraPathKeys != nil && (extraPathKeys[kl] || extraPathKeys[keyNormalizer.Replace(kl)])):
-				// Keep the raw value: cleaning before symlink resolution can
-				// turn "link/../x" into a path the server never opens.
-				s.paths = append(s.paths, t)
-				resolved, resolvedOK := canonicalPath(t)
-				s.targets = append(s.targets, callTarget{
-					value: t, category: protectedCategoryWithDirs(t, extraDirs)})
-				protected := resolvedOK && protectedCanonicalPathWithDirs(resolved, extraDirs)
-				if !protected {
-					protected = protectedTargetPathWithDirs(t, extraDirs)
-				}
-				if protected {
-					// Protected targets are dialog-approvable unless they are
-					// hard-sensitive: .git, .env, key files, or Guard state.
-					s.protected = true
-					if credentialProtectedTargetPathWithDirs(t, extraDirs) ||
-						(resolvedOK && credentialProtectedCanonicalPathWithDirs(resolved, extraDirs)) {
-						s.credential = true
-					}
-					if isHardSensitivePath(t, extraDirs) ||
-						(resolvedOK && isHardSensitivePath(resolved, extraDirs)) {
-						s.sensitive = true
-					}
-				} else if isSensitivePath(t) {
-					s.sensitive = true
-				} else if resolvedOK && isSensitivePath(resolved) {
-					// A symlink inside the scratch root can hide a sensitive
-					// target; treat its resolved name as the destination too.
-					s.sensitive = true
-				}
-			case isHostPort(t):
-				s.egress = true
-				s.targets = append(s.targets, callTarget{
-					value: t, category: protectedCategoryWithDirs(t, extraDirs)})
-				if h := hostFromArgument(t); h != "" {
-					s.egressHosts = append(s.egressHosts, h)
-				}
-			case protectedTargetPathWithDirs(t, extraDirs):
-				s.protected = true
-				s.targets = append(s.targets, callTarget{
-					value: t, category: protectedCategoryWithDirs(t, extraDirs)})
-				if credentialProtectedTargetPathWithDirs(t, extraDirs) {
-					s.credential = true
-				}
-				if isHardSensitivePath(t, extraDirs) {
-					s.sensitive = true
-				}
-			case isSensitivePath(t):
-				s.sensitive = true
-			case looksLikePath(t) || hasPathSyntax(t):
-				// Unknown destination: never let it ride a fast path.
-				s.ambiguous = true
-			}
-		case []any:
-			for _, x := range t {
-				walk(key, x)
-			}
-		case map[string]any:
-			for k, x := range t {
-				walk(k, x)
-			}
-		}
+	// The classification core lives in internal/engine. The adapter keeps the
+	// legacy stdio/HTTP decision code on the same path rules as the sidecar.
+	es := engine.ScanArgsWithPatterns(args, extraPathKeys, extraDirs, currentSensitivePatterns())
+	s := callScan{
+		paths:       es.Paths,
+		egress:      es.Egress,
+		egressHosts: es.EgressHosts,
+		sensitive:   es.Sensitive,
+		protected:   es.Protected,
+		credential:  es.Credential,
+		ambiguous:   es.Ambiguous,
 	}
-	for k, v := range args {
-		walk(k, v)
+	for _, t := range es.Targets {
+		s.targets = append(s.targets, callTarget{value: t.Value, category: t.Category})
 	}
 	return s
 }
@@ -7764,38 +7927,14 @@ func isWindowsDrivePath(s string) bool {
 }
 
 func isSensitivePath(p string) bool {
-	return isSensitivePathParts(p, true)
-}
-
-func isSensitivePathParts(p string, checkGit bool) bool {
 	// Invisible characters must not be able to hide a sensitive name.
 	p = stripInvisible(p)
-	// Treat both separators as path separators so Windows-shaped probes are
-	// classified the same way on every platform.
-	norm := strings.TrimRight(strings.ReplaceAll(p, `\`, "/"), "/")
-	for _, c := range strings.Split(norm, "/") {
-		lower := strings.ToLower(c)
-		if (checkGit && lower == ".git") || strings.HasPrefix(lower, ".env") ||
-			strings.HasPrefix(lower, "id_rsa") || strings.HasPrefix(lower, "id_ed25519") {
-			return true
-		}
-	}
-	base := strings.ToLower(norm)
-	if i := strings.LastIndexByte(base, '/'); i >= 0 {
-		base = base[i+1:]
-	}
-	if strings.HasPrefix(base, ".env") || strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") {
+	if engine.IsHardCredentialPath(p) {
 		return true
 	}
-	switch filepath.Ext(base) {
-	case ".pem", ".key", ".p12", ".pfx":
-		return true
-	}
+	// Policy sensitive_paths and the shared default floor.
 	for _, pattern := range currentSensitivePatterns() {
-		if !checkGit && sensitivePatternIsGit(pattern) {
-			continue
-		}
-		if sensitivePatternMatches(pattern, norm) {
+		if sensitivePatternMatches(pattern, p) {
 			return true
 		}
 	}
@@ -8655,6 +8794,75 @@ func hasDuplicateKeys(b []byte) bool {
 	}
 }
 
+// duplicateKeyReplyID echoes the parsed top-level id when the frame's id is
+// itself unambiguous. The frame has a duplicate key somewhere, so the id is
+// withheld only when that duplicate is the id or a case variant of it. A null
+// id is used when the frame or the id cannot be parsed cleanly.
+func duplicateKeyReplyID(b []byte, f frame) json.RawMessage {
+	raw, ok := f["id"]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if topLevelKeyRepeated(b, "id") || hasDuplicateKeys(raw) || hasFoldCollidingKeys(raw) {
+		return nil
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return nil
+	}
+	switch value.(type) {
+	case nil, string, float64: // JSON-RPC scalar id
+	default:
+		return nil
+	}
+	return raw
+}
+
+// topLevelKeyRepeated reports whether the top-level JSON object names key more
+// than once (case-insensitively). It is only called on bytes that already
+// decoded as an object.
+func topLevelKeyRepeated(b []byte, key string) bool {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	depth := 0
+	expectKey := false
+	count := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return true // unparseable: treat the key as ambiguous
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				if depth == 0 {
+					expectKey = true
+				}
+				depth++
+			case '[':
+				depth++
+			default: // '}' or ']'
+				depth--
+				if depth == 0 {
+					return count > 1
+				}
+				if depth == 1 {
+					expectKey = true
+				}
+			}
+		default:
+			if depth == 1 && expectKey {
+				if s, ok := t.(string); ok && strings.EqualFold(s, key) {
+					count++
+				}
+				expectKey = false
+			} else if depth == 1 {
+				expectKey = true
+			}
+		}
+	}
+}
+
 // containsInvisible checks the decoded strings (keys and values) of a JSON value.
 // Checking the re-encoded bytes would miss U+2028 and U+2029, which encoding/json
 // writes as escape sequences.
@@ -8952,10 +9160,25 @@ func (g *Guard) event(kind string, fields map[string]any) {
 	for k, v := range fields {
 		rec[k] = v
 	}
-	b, _ := json.Marshal(rec)
-	g.logMu.Lock()
-	_, _ = g.log.Write(append(b, '\n'))
-	g.logMu.Unlock()
+	if g.chain != nil {
+		if err := g.chain.Write(audit.Record(rec)); err != nil {
+			g.noteAuditDrop(err)
+		}
+	} else {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			g.noteAuditDrop(err)
+		} else if g.log == nil {
+			g.noteAuditDrop(fmt.Errorf("audit log is not open"))
+		} else {
+			g.logMu.Lock()
+			_, err = g.log.Write(append(b, '\n'))
+			g.logMu.Unlock()
+			if err != nil {
+				g.noteAuditDrop(err)
+			}
+		}
+	}
 
 	if g.audit == nil {
 		return
@@ -8975,6 +9198,23 @@ func (g *Guard) event(kind string, fields map[string]any) {
 	if err := g.audit.Enqueue(ev); err != nil {
 		alert("audit event not buffered: %v", err)
 	}
+}
+
+// auditAlertInterval bounds how often a failing local audit log can print to
+// stderr. The counter still increments for every dropped event, so the final
+// count is available even when the alert is rate-limited.
+const auditAlertInterval = time.Minute
+
+func (g *Guard) noteAuditDrop(err error) {
+	dropped := g.droppedAudit.Add(1)
+	g.auditAlertMu.Lock()
+	if !g.auditAlertLast.IsZero() && time.Since(g.auditAlertLast) < auditAlertInterval {
+		g.auditAlertMu.Unlock()
+		return
+	}
+	g.auditAlertLast = time.Now()
+	g.auditAlertMu.Unlock()
+	alert("audit log write failed; %d audit event(s) dropped so far: %v", dropped, err)
 }
 
 func auditTool(fields map[string]any) string {
@@ -9470,7 +9710,7 @@ func runClearTaintCommand(args []string) int {
 	fs := flag.NewFlagSet("clear-taint", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	name := fs.String("name", "", "guard session name (the guard --name, or its command basename)")
-	stateDir := fs.String("state-dir", "", "guard state directory (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "guard state directory (default ~/.sylenix)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -9491,12 +9731,12 @@ func runClearTaintCommand(args []string) int {
 	}
 	state := *stateDir
 	if state == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		state, err = defaultStateDir()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "sylenix-guard clear-taint: cannot find home directory; pass --state-dir")
+			fmt.Fprintln(os.Stderr, "sylenix-guard clear-taint:", err)
 			return 2
 		}
-		state = filepath.Join(home, ".sylenix-poc")
 	}
 	state = resolveDoctorPath(state)
 	ctrl, err := readGuardControl(state, *name)
@@ -9638,7 +9878,7 @@ func runStatsCommand(args []string) int {
 	fs.SetOutput(os.Stderr)
 	name := fs.String("name", "", "server name; reads <state-dir>/audit-<name>.jsonl")
 	file := fs.String("file", "", "path to an audit log")
-	stateDir := fs.String("state-dir", "", "state directory for --name (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "state directory for --name (default ~/.sylenix)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return 0
@@ -9655,6 +9895,10 @@ func runStatsCommand(args []string) int {
 		fmt.Fprintln(os.Stderr, "sylenix-guard stats: give exactly one of --name or --file")
 		return 2
 	}
+	if *name != "" && !validDoctorName(*name) {
+		fmt.Fprintln(os.Stderr, "sylenix-guard stats: --name must be a simple name without path separators or control characters")
+		return 2
+	}
 	if visited["state-dir"] && *file != "" {
 		fmt.Fprintln(os.Stderr, "sylenix-guard stats: --state-dir is only valid with --name")
 		return 2
@@ -9667,12 +9911,12 @@ func runStatsCommand(args []string) int {
 	if *name != "" {
 		state := *stateDir
 		if state == "" {
-			home, err := os.UserHomeDir()
+			var err error
+			state, err = defaultStateDir()
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "sylenix-guard stats: cannot find home directory; pass --state-dir")
+				fmt.Fprintln(os.Stderr, "sylenix-guard stats:", err)
 				return 2
 			}
-			state = filepath.Join(home, ".sylenix-poc")
 		}
 		state = resolveDoctorPath(state)
 		path = filepath.Join(state, "audit-"+*name+".jsonl")
@@ -9980,7 +10224,7 @@ func runDoctorCommand(args []string) int {
 	fs.SetOutput(os.Stderr)
 	jsonOut := fs.Bool("json", false, "print machine-readable JSON")
 	policyPath := fs.String("policy", "", "check this policy file instead of the wrapper or default policy")
-	stateDir := fs.String("state-dir", "", "state directory used when a wrapper does not pin one (default ~/.sylenix-poc)")
+	stateDir := fs.String("state-dir", "", "state directory used when a wrapper does not pin one (default ~/.sylenix)")
 	requireSignatures := fs.Bool("require-signatures", false, "report policy and pin files whose signature cannot be verified")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -10589,7 +10833,15 @@ func (d *doctorRun) defaultStateDir() string {
 	if d.home == "" {
 		return ""
 	}
-	return filepath.Join(d.home, ".sylenix-poc")
+	newDir := filepath.Join(d.home, ".sylenix")
+	legacy := filepath.Join(d.home, ".sylenix-poc")
+	if _, err := os.Stat(newDir); err == nil {
+		return newDir
+	}
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return newDir
 }
 
 func (d *doctorRun) pinsPath(s doctorServer) string {
@@ -11202,7 +11454,7 @@ func guardBinaryVersion(path string) (string, bool, string) {
 	if err != nil {
 		return "", false, "not a readable Go binary"
 	}
-	if info.Main.Path != "sylenix-guard-poc" {
+	if info.Main.Path != "github.com/ANIMANxd/sylenix-guard" && info.Main.Path != "sylenix-guard-poc" {
 		return "", false, "not a Sylenix Guard binary"
 	}
 	for _, setting := range info.Settings {
@@ -11322,7 +11574,7 @@ func runConfigCommand(action string, args []string) int {
 	stateDir := ""
 	if action == "install" {
 		fs.StringVar(&policyPath, "policy", "", "policy file to update with the server allowlist (default: <state-dir>/policy.yaml)")
-		fs.StringVar(&stateDir, "state-dir", "", "state directory for the default policy file (default ~/.sylenix-poc)")
+		fs.StringVar(&stateDir, "state-dir", "", "state directory for the default policy file (default ~/.sylenix)")
 	}
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {

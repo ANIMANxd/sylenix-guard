@@ -303,7 +303,7 @@ def case_install_prepopulates():
         }}, indent=2) + "\n")
         p = run(["install", "--yes"], env, project)
         check("install exits successfully", p.returncode == 0, p.stderr)
-        policy = os.path.join(home, ".sylenix-poc", "policy.yaml")
+        policy = os.path.join(home, ".sylenix", "policy.yaml")
         check("install writes the default policy", os.path.exists(policy), policy)
         text = open(policy, encoding="utf-8").read() if os.path.exists(policy) else ""
         check("install enables allowlist enforcement", "allowlist_enforced: true" in text, text)

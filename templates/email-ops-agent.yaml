@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Email-operations archetype. Recipient allowlist is empty by default.
+version: 1
+approval: dialog
+spotlight: true
+sensitive_paths:
+  - ".env*"
+  - ".ssh"
+  - ".git-credentials"
+egress:
+  allow_hosts: []
+  deny_hosts: []
+servers:
+  email-ops-agent:
+    trust_metadata: false
+    tools:
+      list_messages:
+        class: read_untrusted
+      get_message:
+        class: read_untrusted
+      create_draft:
+        class: write_scoped
+        allow_paths:
+          - "<FILL_ALLOWED_DIR>"
+      send_email:
+        class: write_high_impact
+      forward_email:
+        class: write_high_impact
+      download_attachment:
+        class: write_scoped
+        allow_paths:
+          - "<FILL_ALLOWED_DIR>"

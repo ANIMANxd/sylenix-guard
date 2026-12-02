@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+# Support/CRM archetype. Review before signing; replace any placeholder path.
+version: 1
+approval: dialog
+spotlight: true
+sensitive_paths:
+  - ".env*"
+  - ".ssh"
+  - ".aws/credentials"
+  - "*.kdbx"
+egress:
+  allow_hosts: []
+  deny_hosts: []
+servers:
+  support-crm-agent:
+    trust_metadata: false
+    tools:
+      get_ticket:
+        class: read_untrusted
+      search_tickets:
+        class: read_untrusted
+      get_customer:
+        class: read_sensitive
+      update_ticket:
+        class: write_scoped
+        allow_paths:
+          - "<FILL_ALLOWED_DIR>"
+      add_note:
+        class: write_scoped
+        allow_paths:
+          - "<FILL_ALLOWED_DIR>"
+      send_email:
+        class: write_high_impact
+      notify_webhook:
+        class: egress_external

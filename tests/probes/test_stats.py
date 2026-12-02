@@ -123,6 +123,28 @@ def case_clear_events():
         check("clear events: prompts per active hour is 12.0", "approval prompts per active hour: 12.0" in out, out)
 
 
+def case_name_traversal():
+    print("stats --name rejects path separators and traversal")
+    with tempfile.TemporaryDirectory() as base:
+        state = os.path.join(base, "state")
+        os.makedirs(state)
+        outside = os.path.join(base, "outside.jsonl")
+        write_log(outside, [
+            {"ts": "2026-11-09T10:00:00Z", "server": "t", "event": "start"},
+            {"ts": "2026-11-09T10:01:00Z", "server": "t", "event": "exit", "code": 0},
+        ])
+        bad_names = ["..", "../outside", "..\\outside", "sub/name", "x/../../../outside"]
+        for name in bad_names:
+            p = run(["stats", "--name", name, "--state-dir", state])
+            check(f"name traversal: {name!r} exits 2", p.returncode == 2, p.stdout)
+        write_log(os.path.join(state, "audit-t.jsonl"), [
+            {"ts": "2026-11-09T10:00:00Z", "server": "t", "event": "start"},
+            {"ts": "2026-11-09T10:01:00Z", "server": "t", "event": "exit", "code": 0},
+        ])
+        p = run(["stats", "--name", "t", "--state-dir", state])
+        check("name traversal: a normal name is still accepted", p.returncode == 0, p.stderr)
+
+
 def case_usage():
     print("stats usage errors")
     with tempfile.TemporaryDirectory() as base:
@@ -155,6 +177,7 @@ def main():
     case_named_log()
     case_short_active()
     case_clear_events()
+    case_name_traversal()
     case_usage()
     print(f"\n{passed} passed, {len(failed)} failed")
     sys.exit(1 if failed else 0)

@@ -27,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	"sylenix-guard-poc/teams/policyserver"
+	"github.com/ANIMANxd/sylenix-guard/teams/policyserver"
 )
 
 const version = "0.1.0"

@@ -1,5 +1,9 @@
 # POC_SPIKE.md — Sylenix Guard: 72-Hour Spike (v2)
 
+> **Archived historical record.** This is the completed 72-hour POC spike, kept for provenance and decision history.
+> It is superseded by [`docs/V02_NON_CODING_MVP.md`](../V02_NON_CODING_MVP.md) as the active scope.
+> Do not use it to justify new work; see `AGENTS.md`, `docs/OPEN_CORE_BOUNDARY.md` and the v0.2 spec.
+
 **Timebox:** 72 hours (one weekend)
 **Code:** about 1200 lines of Go (standard library only, `CGO_ENABLED=0`) plus about 1000 lines of Python for the demo and tests
 **Goal:** find out, with real evidence, whether a deterministic stdio gateway stops a real agent from being hijacked, what that costs legitimate work, and whether anyone would leave it switched on.

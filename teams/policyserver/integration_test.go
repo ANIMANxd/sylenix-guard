@@ -26,8 +26,8 @@ import (
 	"testing"
 	"time"
 
-	"sylenix-guard-poc/teams/auditevent"
-	"sylenix-guard-poc/teams/policyserver"
+	"github.com/ANIMANxd/sylenix-guard/teams/auditevent"
+	"github.com/ANIMANxd/sylenix-guard/teams/policyserver"
 )
 
 const (

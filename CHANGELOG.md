@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- Renamed the Go module to `github.com/ANIMANxd/sylenix-guard`, updated all
+  internal imports, lowered the `go` directive to 1.24, and removed the pinned
+  toolchain line so air-gapped machines can build with a compatible local Go.
+- Fixed N1: tainted read-class tools now hard-block `.aws/credentials`,
+  `.git-credentials`, `.docker/config.json`, `.kube/config`, `.pgpass`,
+  `.config/gh/hosts.yml`, `.gnupg/*`, `terraform.tfstate`,
+  `service-account.json`, `credentials.json`, `secrets.yaml`, `*.kdbx`,
+  everything under `.ssh/`, and the SSH private-key prefixes `id_rsa*`,
+  `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `id_xmss*`, `id_sk_*` (excluding
+  `.pub`). KYC names such as `id_card.pdf` are ordinary reads.
+- Fixed N2: non-empty `initialize.instructions` pin as `instructions:initialize`;
+  first sight or change taints, an unchanged reviewed pin does not, and
+  `pins review` can clear the latch. Documented the exact behavior.
+- Fixed N3: a `DUPLICATE_KEYS` rejection echoes a clean top-level id and uses
+  `null` only when the frame or id is ambiguous or unparseable.
+- Fixed #22: `stats --name` validates with `validDoctorName`, rejecting path
+  separators, `.`/`..` and control/invisible characters.
+- Fixed #23: local audit write failures increment an in-memory counter and emit
+  a rate-limited stderr alert; pin write/rename failures are returned, audited
+  and alerted instead of being discarded.
+- Added core Go unit tests (`make core-test`) and probes for N1-N3, `stats`
+  name traversal and pin-write failure.
+- Documented the engine-sharing status: the Sidecar uses `internal/engine`
+  end-to-end; MCP stdio/HTTP retains the Phase 1 taint-only bridge and does not
+  implement `ConfidentialLatched`. Shared path, audit, webhook and observe
+  helpers are listed in `docs/ARCHITECTURE.md` section 1.5.
+- Added the v0.2 non-coding MVP: `internal/engine`, `internal/policy`,
+  `internal/audit`, `internal/observe`, `internal/generate`,
+  `internal/approval` and `internal/sidecar`; `sylenix-guard serve` with
+  `/v1/check`, `/v1/ingest` and `/v1/health`; per-session isolation and bounds;
+  `--mode observe`; `policy generate`; HMAC webhook approval with signed
+  responses and no redirects; hash-chained audit with restart continuation and
+  `audit verify`; four non-coding templates; and zero-dependency Python/TS SDKs.
+- Added `docs/V02_NON_CODING_MVP.md`, `docs/OPEN_CORE_BOUNDARY.md`, an updated
+  `AGENTS.md`, and archived the POC record under `docs/archive/POC_SPIKE.md`.
+  The default state directory is now `~/.sylenix`, with a warning-only fallback
+  to `~/.sylenix-poc`.
 - Added `tests/probes/test_redteam_2026_11.py`, which drives the real Guard over
   raw stdio JSON-RPC and Streamable HTTP and tracks the F1-F9 red-team findings.
 - Refused `tools/call` frames whose object keys collide under Unicode simple
@@ -61,6 +98,8 @@
 - Credited F1-F9 in `SECURITY.md` and listed them as fixed in v0.1.2.
 - Documented shared-taint scope, metadata trust/review, exact-file grants,
   `SHARED_TAINT_OFF` and the single-server evaluation scope.
+- Added the 2026-11-13 external red-team re-run report and raw logs; no canary
+  reached the sink and all bypass rows were blocked.
 
 ## 2026-11-11
 

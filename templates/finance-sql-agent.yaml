@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+# Finance/SQL archetype. SQL is not parsed in v0.2; every query result is
+# business-confidential, and mutations require approval.
+version: 1
+approval: dialog
+spotlight: true
+sensitive_paths:
+  - ".env*"
+  - ".ssh"
+  - ".aws/credentials"
+  - ".pgpass"
+egress:
+  allow_hosts: []
+  deny_hosts: []
+servers:
+  finance-sql-agent:
+    trust_metadata: false
+    tools:
+      run_select:
+        class: read_sensitive
+        path_keys:
+          - "database"
+      run_mutation:
+        class: write_high_impact
+        path_keys:
+          - "database"
+      export_report:
+        class: write_scoped
+        allow_paths:
+          - "<FILL_ALLOWED_DIR>"
+      post_ledger:
+        class: write_high_impact
+      send_report:
+        class: egress_external

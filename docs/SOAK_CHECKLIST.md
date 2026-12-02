@@ -7,7 +7,7 @@ Goal: one full working day with the guard in front of one real MCP server, in th
 - [ ] `make check` passes and `bin/sylenix-guard` is built.
 - [ ] The host config wraps one server (a scratch folder, not real work) and uses `--approve dialog`.
 - [ ] After restarting the host, the server's tools are listed normally.
-- [ ] `~/.sylenix-poc/audit-<name>.jsonl` exists and contains `tool_pinned` events. Use those tool names to correct your `--readonly` list.
+- [ ] `~/.sylenix/audit-<name>.jsonl` exists and contains `tool_pinned` events. Use those tool names to correct your `--readonly` list.
 
 ## Things to do on purpose
 
@@ -26,4 +26,4 @@ Write down every false block (something legitimate that was blocked or prompted)
 
 - [ ] Run `python3 scripts/summarize_audit.py --name <name>` and paste the output into docs/FEEDBACK_LOG.md.
 - [ ] Hours you actually worked with the agent today: ___ (compare with the active time the summary reports).
-- [ ] Gate B questions from POC_SPIKE.md section 10: did the guard break the host or any real tool? Were there more than about 10 prompts per hour?
+- [ ] Gate B questions from `docs/archive/POC_SPIKE.md` section 10: did the guard break the host or any real tool? Were there more than about 10 prompts per hour?

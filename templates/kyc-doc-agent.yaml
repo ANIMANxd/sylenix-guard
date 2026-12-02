@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# KYC/document-review archetype. Business KYC files such as id_card.pdf are
+# ordinary reads; SSH private-key prefixes and .ssh/ remain hard-blocked.
+version: 1
+approval: dialog
+spotlight: true
+sensitive_paths:
+  - ".ssh"
+  - ".aws/credentials"
+  - ".kube/config"
+  - ".docker/config.json"
+  - "credentials.json"
+  - "*.kdbx"
+egress:
+  allow_hosts: []
+  deny_hosts: []
+servers:
+  kyc-doc-agent:
+    trust_metadata: false
+    tools:
+      extract_document:
+        class: read_sensitive
+      ocr_page:
+        class: read_sensitive
+      store_document:
+        class: write_scoped
+        allow_paths:
+          - "<FILL_ALLOWED_DIR>"
+      update_kyc_status:
+        class: write_high_impact
+      fetch_registry:
+        class: egress_external

@@ -1,4 +1,4 @@
-# AGENTS.md — Sylenix Guard
+# Sylenix Guard — full product specification
 
 **Product:** Sylenix Guard, a capability-bound agent gateway and runtime firewall
 **Organization:** Sylenix Labs LLP (Bengaluru, Karnataka, India)
@@ -41,12 +41,15 @@ make bench                   # reproducible benchmark run (ASR + utility + laten
 
 Sylenix Guard sits in-line between an agent runtime (Cursor, Claude Desktop, LangGraph, custom worker pools) and the tools it calls: MCP servers, databases, network endpoints, and shell execution. It enforces deterministic capability rules, tracks where data came from, requires out-of-band human approval for risky actions, keeps real credentials away from the model, and writes tamper-evident evidence of every decision.
 
-It runs in two topologies:
+It runs in three topologies:
 
 - **Mode 1, stdio interceptor:** sits between a host application and a spawned child MCP server, mediating the stdio JSON-RPC stream.
 - **Mode 2, Layer-7 reverse proxy:** mediates HTTP/mTLS, SSE, multi round-trip requests, and provider-native `/v1/chat/completions` and `/v1/messages` tool calls. The current build implements the Streamable HTTP MCP part (one remote server, MCP 2025-11-25, with 2026-07-28 tolerance); provider-native endpoints, multi-server routing, and credential brokering remain future work.
+- **Mode 3, Local Sidecar Check API:** a loopback-only local endpoint for non-MCP agents such as LangGraph, CrewAI, the OpenAI SDK and custom workers. The agent calls `POST /v1/check` before a tool action and `POST /v1/ingest` with a tool result; `GET /v1/health` reports liveness. The same deterministic engine and taint state decide the call, so Mode 3 is not a second policy implementation. The API and its zero-dependency Python/TypeScript clients are implemented in v0.2 and specified in [`V02_NON_CODING_MVP.md`](V02_NON_CODING_MVP.md).
 
 **What it is not:** it does not see anything that does not pass through it (see section 3.4), and it does not secure the model's own replies to the user. It reduces and contains risk; it does not make an agent "safe" in general.
+
+The public/proprietary split for these topologies is defined in [`OPEN_CORE_BOUNDARY.md`](OPEN_CORE_BOUNDARY.md). The public core must run with zero internet egress and no third-party Go modules; the commercial layer is a separate repository and license.
 
 ---
 
@@ -307,6 +310,8 @@ Data carries these labels. A session carries two latches: `TaintLatched` (any `U
 
 ### Layer 5: Risk Advisor (`internal/advisor`, `cmd/advisor-worker`)
 
+**Status:** optional Phase 3. The default v0.2 deployment is **100% deterministic with zero ML dependency**: no ONNX runtime, no model file, no advisor process and no inference call in the enforcement loop. A deployment that does not enable the advisor must behave exactly like the deterministic engine. Nothing in this layer may become a prerequisite for allow, deny or approval.
+
 **Objective:** a cheap, non-autoregressive second opinion on ambiguous calls. It tightens; it never loosens.
 
 - **Isolation:** separate OS process, local IPC only.
@@ -335,6 +340,7 @@ Data carries these labels. A session carries two latches: `TaintLatched` (any `U
 - **Channels** (`approval.channel` in config):
   - `os_biometric`: local interactive use. macOS via LocalAuthentication (Touch ID), Windows via Windows Hello (UserConsentVerifier), Linux via polkit/D-Bus.
   - `webauthn_remote`: headless and CI use. A signed approval request goes to a second, separate device the approver controls. The relay protocol is an open decision (section 12).
+  - `webhook_internal`: the default channel for headless production servers on a private network. The guard posts a canonical JSON payload to an operator-configured internal Slack, Teams or HTTP approval endpoint, signed with HMAC-SHA256 over the timestamp, nonce and body. The payload contains the tool, action hash, argument key names and target categories, never message bodies, SQL, credentials or tool output. The channel is fail-closed: a timeout, non-2xx response, bad signature, malformed body or unknown decision is **deny**. The only endpoint allowed is an internal host chosen by the operator; the public core makes no other outbound call. The exact payload and replay rules are in [`V02_NON_CODING_MVP.md`](V02_NON_CODING_MVP.md) section 6.
   - `admin_preissued`: an authenticated admin pre-issues scoped grants for unattended pipelines.
   - If no configured channel is available, the answer is **deny**.
 - **What the human sees is derived from the same canonical arguments that were hashed**, never from an agent-supplied description. Control characters and confusable Unicode are rendered visibly. If the action cannot be shown faithfully (for example oversized arguments), it cannot be approved.
@@ -394,7 +400,10 @@ Rules:
 
 **Objective:** a tamper-evident audit trail that supports security-safeguard and audit obligations under India's DPDP Act 2023 and SOC 2 Type II. It provides evidence. It does not by itself make anyone compliant, and any compliance claim needs review by counsel.
 
-- Append-only WAL. Each record carries `prev_hash`, which forms a hash chain. Batches of records are periodically rolled into a Merkle tree, and the signed root is flushed to external immutable storage (S3 Object Lock, Azure immutable blobs, or an RFC 3161 timestamping authority).
+- **Default: 100% air-gapped local evidence.** Append-only JSONL on local durable storage. Each record carries `seq` and `prev_hash`, which forms a SHA-256 hash chain; an optional Ed25519 signature covers each record hash. `sylenix-guard audit verify` recomputes the chain offline. A local WORM export (append-only file, immutable snapshot, optical or on-prem object store) is the first-class evidence target; it needs no internet connection.
+- **On-prem SIEM is first-class.** RFC 5424 export to an operator-controlled collector is the default integration. Native connectors for a hosted SIEM are a commercial-layer feature and are not required for local evidence.
+- Cloud immutable storage (S3 Object Lock, Azure immutable blobs) and an RFC 3161 timestamping authority are **optional** remote sinks only. They are disabled by default and must never be required for the enforcement loop, local verification or startup.
+- Batches of records may be rolled into a Merkle tree and the signed root written to the selected local or optional remote sink.
 - **Argument-derived values are never stored as plain hashes.** Low-entropy arguments (phone numbers, IDs) can be brute-forced from a bare SHA-256. The ledger stores `ActionRef = HMAC-SHA256(ledger_key, ActionHash)`, and the raw `ActionHash` stays in memory only. `ledger_key` is per-tenant and lives in the vault or TPM.
 - Records contain no raw arguments, secrets, or PII; only keyed hashes and canonical schema paths.
 
@@ -403,7 +412,8 @@ type LedgerRecord struct {
     SequenceNumber uint64    `json:"seq"`
     Timestamp      time.Time `json:"ts"`
     ActionRef      [32]byte  `json:"action_ref"`   // HMAC of ActionHash, not the hash itself
-    ClientIdentity string    `json:"client_id"`
+    AgentID        string    `json:"agent_id"`     // the autonomous worker or process
+    PrincipalID    string    `json:"principal_id"` // the human/service owner on whose behalf it acts
     EffectClass    string    `json:"effect"`
     Tainted        bool      `json:"tainted"`
     Confidential   bool      `json:"confidential"`
@@ -415,6 +425,10 @@ type LedgerRecord struct {
     Signature      []byte    `json:"sig"`
 }
 ```
+
+The older `developer_id` field is retained only as a compatibility input for
+existing Phase 1 audit files. New records emit `agent_id` and `principal_id`;
+documentation must not describe the ledger as tracking developers only.
 
 - Signing uses a Secure Enclave or TPM key where one exists. Where none exists (many VMs, some arm64 Linux hosts), fall back to a software key in the OS keychain and record `key_class: software`. Compliance mode can require `hardware` and refuse to start otherwise.
 - The ledger append is asynchronous; the hot path only enqueues.

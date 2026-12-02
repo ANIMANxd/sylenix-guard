@@ -26,7 +26,7 @@ import (
 	"strings"
 	"sync"
 
-	"sylenix-guard-poc/teams/auditevent"
+	"github.com/ANIMANxd/sylenix-guard/teams/auditevent"
 )
 
 const (

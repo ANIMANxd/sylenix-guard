@@ -4,7 +4,7 @@ Sylenix Guard can read one versioned policy file per run. It replaces the
 repetitive `--readonly`, `--trust`, `--approve`, `--allow-write-under` and
 `--no-spotlight` flags; the flags still work and override the file when set.
 
-The paid-tier `--team-url` mode adds a signed team policy pulled over HTTPS. In
+The legacy `--team-url` mode adds a signed team policy pulled over HTTPS. In
 that mode the local file described here is an overlay that can only tighten the
 team policy. See [`teams/README.md`](../teams/README.md) for the service, pull
 cadence, cache, token model and merge rules.
@@ -45,7 +45,7 @@ sylenix-guard keys init --key /secure/guard-keys/team.key --force
 `--out DIR` creates `DIR/policy-signing.key` and `DIR/policy-signing.key.pub`;
 `--key PATH` names the private key file explicitly. The private key is written
 with mode `0600` outside the state directory (the default state directory is
-`~/.sylenix-poc`). `keys init` refuses to place it inside the state directory and
+`~/.sylenix`). `keys init` refuses to place it inside the state directory and
 prints a warning: anyone who can read the private key can loosen Guard. Keep it
 off the agent machine or in a protected team store, and never commit it.
 
@@ -102,8 +102,8 @@ a new one; new pins stay in memory for that session and are not written
 unsigned. To pre-sign or repair an existing store:
 
 ```bash
-sylenix-guard pins sign --name filesystem --state-dir ~/.sylenix-poc --key /secure/guard-keys/policy-signing.key
-sylenix-guard pins verify --name filesystem --state-dir ~/.sylenix-poc --pubkey /secure/guard-keys/policy-signing.key.pub
+sylenix-guard pins sign --name filesystem --state-dir ~/.sylenix --key /secure/guard-keys/policy-signing.key
+sylenix-guard pins verify --name filesystem --state-dir ~/.sylenix --pubkey /secure/guard-keys/policy-signing.key.pub
 ```
 
 `--reset-pins` removes both the pin file and its signature. With a private key,
@@ -115,7 +115,7 @@ pinned tool, resource, prompt and resource template. To inspect them and approve
 each definition:
 
 ```bash
-sylenix-guard pins review --name filesystem --state-dir ~/.sylenix-poc
+sylenix-guard pins review --name filesystem --state-dir ~/.sylenix
 ```
 
 The command prints each definition's name and full description and asks `y/N`
@@ -224,14 +224,16 @@ The shorter `servers.<name>.<tool>` form is also accepted, with
 to `exec`, the most restrictive class that can still be approved by a human; it
 is never treated as a read tool.
 
-`trust_metadata` defaults to false. On first sight, non-empty initialize
-instructions, definition descriptions/titles and completion values latch
-`TAINT_SERVER_INSTRUCTIONS`, `TAINT_SERVER_METADATA` and
-`TAINT_SERVER_COMPLETION`. Already-pinned unchanged definitions do not re-taint,
-and pins marked `"reviewed": true` by `pins review` are accepted on restart. Set
-`trust_metadata` to true only for a server whose metadata you have reviewed and
-trust. In team mode the local policy can narrow a remote `true` to `false`, but
-it cannot turn on metadata trust that the team floor did not grant.
+`trust_metadata` defaults to false. Non-empty initialize instructions pin as
+`instructions:initialize`: first sight or a changed string latches
+`TAINT_SERVER_INSTRUCTIONS`, while an unchanged string from a pin marked
+`"reviewed": true` by `pins review` does not. First-sight definition
+descriptions/titles latch `TAINT_SERVER_METADATA`, and completion values latch
+`TAINT_SERVER_COMPLETION`. Already-pinned unchanged definitions do not re-taint.
+Set `trust_metadata` to true only for a server whose metadata and instructions
+you have reviewed and trust. In team mode the local policy can narrow a remote
+`true` to `false`, but it cannot turn on metadata trust that the team floor did
+not grant.
 
 ## Built-in profiles
 
@@ -348,8 +350,10 @@ the guard's working directory.
 For non-`read` tools, hard blocks come before the class decision: a tainted
 call whose path touches a sensitive name is `SENSITIVE_TARGET`, and a protected
 agent-instruction or persistence target is `SENSITIVE_TARGET` (dialog-only when
-`approval: dialog`). A `read` tool bypasses the sink checks, exactly like
-`--readonly`; list only pure reads there.
+`approval: dialog`). A tainted `read` tool still runs the sensitive and
+hard-credential scan, so it cannot fetch `.env`, a key file, `.ssh`, `.aws`,
+`credentials.json`, `*.kdbx` or another hard-sensitive target. It does skip the
+sink-only egress decision, exactly like `--readonly`; list only pure reads there.
 
 For a non-`egress` tool that carries an egress argument, an allow-listed host
 lifts the `EGRESS_TARGET` hard block but does not authorize the call by itself:
@@ -368,6 +372,17 @@ The built-in floor includes `.git`, `.env*`, `id_rsa*`, `id_ed25519*`,
 (`go.mod`, `package.json`, `Makefile`, `Dockerfile`, ...). A policy file can
 add to that floor but cannot remove it. `.git` is hard-blocked, including
 `.git/hooks`; no dialog, grant or scratch rule can approve it.
+
+The hard-credential floor is separate from `sensitive_paths` and cannot be
+removed or relaxed by policy. It blocks `.aws/credentials`,
+`.git-credentials`, `.docker/config.json`, `.kube/config`, `.pgpass`,
+`.config/gh/hosts.yml`, everything under `.gnupg/` and `.ssh/`,
+`terraform.tfstate`, `service-account.json`, `credentials.json`,
+`secrets.yaml`, `*.kdbx`, and the SSH private-key prefixes `id_rsa*`,
+`id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `id_xmss*`, `id_sk_*` (excluding
+`.pub`). Business KYC documents such as `id_card.pdf` are not SSH keys and are
+not blocked by this rule. It applies to tainted reads and to sinks, including a
+credential value under an unknown argument key.
 
 ## Egress hosts
 
@@ -409,8 +424,8 @@ sylenix-guard policy print-default > policy.yaml
 sylenix-guard keys init [--out DIR | --key PATH] [--force] [--state-dir DIR]
 sylenix-guard policy sign --policy ./policy.yaml --key ~/.sylenix-keys/policy-signing.key
 sylenix-guard policy verify --policy ./policy.yaml --pubkey ~/.sylenix-keys/policy-signing.key.pub
-sylenix-guard pins sign --name filesystem --state-dir ~/.sylenix-poc --key ~/.sylenix-keys/policy-signing.key
-sylenix-guard pins verify --name filesystem --state-dir ~/.sylenix-poc --pubkey ~/.sylenix-keys/policy-signing.key.pub
+sylenix-guard pins sign --name filesystem --state-dir ~/.sylenix --key ~/.sylenix-keys/policy-signing.key
+sylenix-guard pins verify --name filesystem --state-dir ~/.sylenix --pubkey ~/.sylenix-keys/policy-signing.key.pub
 
 # Add the currently configured command for a named server.
 sylenix-guard allow <name> [--policy PATH] [--state-dir DIR] [--yes]

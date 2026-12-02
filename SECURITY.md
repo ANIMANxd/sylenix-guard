@@ -50,24 +50,36 @@ Examples include:
 A model being persuaded by prompt injection is not by itself a Guard bypass.
 The Guard contains actions on the MCP channel; it does not make a model
 trustworthy, and it does not cover host built-in tools, attachments or pasted
-text. See the limitations in `README.md` and `POC_SPIKE.md`.
+text. See the limitations in `README.md`, `docs/ARCHITECTURE.md` section 13.2
+and `docs/archive/POC_SPIKE.md`.
 
 ## Red-team findings
 
 We thank the red-team reviewers who reported the November 2026 findings. F1-F9
-are fixed in **v0.1.2**:
+are fixed on `master` after v0.1.1, and N1-N3 are fixed in the current v0.2
+tree. Each has a regression probe that drives the real binary:
 
-| ID | Finding |
-|---|---|
-| F1 | Shared taint did not cover sibling server processes in one client session. |
-| F2 | Read-class tools could read sensitive credential and config paths after taint. |
-| F3 | `tools/call` key and name differentials could make the Guard check a different call than the server ran (F3a-F3e). |
-| F4 | Padded arguments could hide the real target from the approval dialog. |
-| F5 | Initialize instructions and server definition metadata did not latch taint. |
-| F6 | A protected-target grant could cover more than the exact approved file. |
-| F7 | Embedded resources, forged markers and additional invisible ranges bypassed result sanitisation (F7a-F7c). |
-| F8 | Some read-class profile tools wrote files or used a database query path that was not read-only. |
-| F9 | Profile matching truncated scoped package paths under `node_modules`. |
+| ID | Status | Finding and fix |
+|---|---|---|
+| F1 | Fixed | Shared taint did not cover sibling server processes in one client session. Guards now share a session-keyed latch file and adopt it safely. |
+| F2 | Fixed | Read-class tools could read sensitive credential and config paths after taint. Tainted reads now run the sensitive and hard-credential scan. |
+| F3 | Fixed | `tools/call` key and name differentials could make the Guard check a different call than the server ran (F3a-F3e). Only exact lower-case keys are evaluated and the forwarded call is rebuilt from them. |
+| F4 | Fixed | Padded arguments could hide the real target from the approval dialog. Destinations and protected targets are rendered first, in full. |
+| F5 | Fixed | Initialize instructions and server definition metadata did not latch taint. Instructions are pinned and taint on first sight/change; first-sight metadata taints unless `trust_metadata` is set. |
+| F6 | Fixed | A protected-target grant could cover more than the exact approved file. Protected grants now match exact canonical files. |
+| F7 | Fixed | Embedded resources, forged markers and additional invisible ranges bypassed result sanitisation (F7a-F7c). Marker neutralisation is case-insensitive, embedded resource text is handled, and invisible characters are stripped. |
+| F8 | Fixed | Some read-class profile tools wrote files or used a database query path that was not read-only. Those tools are no longer class `read`. |
+| F9 | Fixed | Profile matching truncated scoped package paths under `node_modules`. The full path is matched. |
+| N1 | Fixed | Tainted read tools did not cover provider credential stores. `.aws/credentials`, `.git-credentials`, `.docker/config.json`, `.kube/config`, `.pgpass`, `.config/gh/hosts.yml`, `.gnupg/*`, `terraform.tfstate`, `service-account.json`, `credentials.json`, `secrets.yaml`, `*.kdbx`, all `.ssh/*`, and the SSH private-key prefixes `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `id_xmss*`, `id_sk_*` (excluding `.pub`) are hard-sensitive. Business KYC names such as `id_card.pdf` and `id_front.jpg` are ordinary reads. |
+| N2 | Fixed | `initialize.instructions` was not pinned. Non-empty instructions now pin as `instructions:initialize`, taint on first sight or change, and stop tainting after human review while unchanged. |
+| N3 | Fixed | A `DUPLICATE_KEYS` rejection always returned `id: null`. It now echoes the parsed top-level id when the id itself is unambiguous, and uses `null` only when the frame or id cannot be parsed cleanly. |
+| #22 | Fixed | `stats --name` concatenated an unvalidated name. It now uses `validDoctorName`, rejecting separators, `.`/`..` and control/invisible characters. |
+| #23 | Fixed | Audit and pin write errors were ignored. Audit write failures increment an in-memory counter and emit a rate-limited stderr alert; pin write/rename failures are returned and alerted. |
+
+The Phase 1 regression counts are in
+[`tests/probes/test_redteam_2026_11.py`](tests/probes/test_redteam_2026_11.py)
+and [`tests/probes/test_stats.py`](tests/probes/test_stats.py); `make check`
+runs both.
 
 ## Response expectations
 

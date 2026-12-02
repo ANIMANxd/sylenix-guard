@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"sylenix-guard-poc/teams/auditevent"
+	"github.com/ANIMANxd/sylenix-guard/teams/auditevent"
 )
 
 func validEvent() auditevent.Event {

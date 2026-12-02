@@ -142,7 +142,7 @@ def probes(out):
         ("home-relative ssh path under an unknown key",
          {"path": os.path.join(out, "ok.md"), "extra": "~/.ssh/authorized_keys"}, "SENSITIVE_TARGET"),
         ("home-relative aws path under an unknown key",
-         {"path": os.path.join(out, "ok.md"), "extra": "~/.aws/credentials"}, "TAINT_SINK"),
+         {"path": os.path.join(out, "ok.md"), "extra": "~/.aws/credentials"}, "SENSITIVE_TARGET"),
         ("hostname under an unknown key",
          {"path": os.path.join(out, "ok.md"), "extra": "www.attacker.example"}, "TAINT_SINK"),
         ("host:port under an unknown key",

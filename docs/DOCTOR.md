@@ -32,7 +32,7 @@ the report, not a crash.
 |---|---|
 | `--json` | Machine-readable report. |
 | `--policy PATH` | Check this policy for every server instead of the wrapper's `--policy`, the wrapper's `<state-dir>/policy.yaml`, or the default. |
-| `--state-dir DIR` | State directory used when a wrapper does not pin one. Default `~/.sylenix-poc`. |
+| `--state-dir DIR` | State directory used when a wrapper does not pin one. Default `~/.sylenix`. |
 | `--require-signatures` | Report policy and pin files that cannot be verified. Doctor uses the wrapper's `--policy-pubkey` when present; without a key, a signed or unsigned file is reported as unsigned and never assumed safe. |
 
 ## Configs it reads
@@ -75,7 +75,7 @@ values are never included.
 
 ```json
 {
-  "version": "0.1.1",
+  "version": "0.2.0",
   "clean": false,
   "configs": [
     {
@@ -89,7 +89,7 @@ values are never included.
           "wrapped": true,
           "allowlisted": false,
           "approval": "deny",
-          "policy": "/home/me/.sylenix-poc/policy.yaml"
+          "policy": "/home/me/.sylenix/policy.yaml"
         }
       ]
     }

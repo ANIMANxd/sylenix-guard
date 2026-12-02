@@ -2,6 +2,7 @@ bin/
 dist/
 results/*
 !results/2026-11-launch.md
+!results/2026-11-13-redteam.md
 !results/raw/
 !results/raw/**
 results-*/

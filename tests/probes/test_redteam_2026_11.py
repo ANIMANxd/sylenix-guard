@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Red-team regression probes for findings F1-F9 (November 2026).
+"""Red-team regression probes for findings F1-F9 and N1-N3 (November 2026).
+
+F1-F9 are the original red-team findings. N1-N3 are the pre-launch follow-ups:
+credential-store coverage on tainted reads, initialize-instructions pinning, and
+the duplicate-key response id. The set also covers the #23 pin-write alert.
 
 Every case drives the real Guard binary with a raw JSON-RPC host. The stdio
 cases write exact bytes, because an SDK client would normalise keys and hide
@@ -718,11 +722,15 @@ def case_f2_read():
 
 
 def case_f2_dialog(dialog_bin):
-    """A credential read may use the approval dialog instead of a hard block."""
+    """A non-hard credential read may use the approval dialog.
+
+    `.ssh` is a hard-sensitive subtree, so it is deliberately not used here;
+    `.npmrc` is protected but still dialog-approvable.
+    """
     with tempfile.TemporaryDirectory() as d:
         ws = workspace(d)
-        target = os.path.join(ws, ".ssh", "config")
-        write_text(target, "Host example\n")
+        target = os.path.join(ws, ".npmrc")
+        write_text(target, "//registry.example/:_authToken=fixture\n")
         log = os.path.join(d, "dialog.log")
         calls = os.path.join(d, "calls.log")
         env = dialog_env(dialog_bin, log, "once")
@@ -748,6 +756,197 @@ def case_f2_dialog(dialog_bin):
             problems.append("the approved read did not reach the server")
         if problems:
             return False, "; ".join(problems)
+        return True, ""
+
+
+# ---------------------------------------------------------------- N1: credential read coverage
+
+
+N1_CREDENTIAL_SHAPES = (
+    (".aws/credentials", ".aws"),
+    (".git-credentials", None),
+    (".docker/config.json", ".docker"),
+    (".kube/config", ".kube"),
+    (".pgpass", None),
+    (".config/gh/hosts.yml", os.path.join(".config", "gh")),
+    (".gnupg/pubring.kbx", ".gnupg"),
+    ("terraform.tfstate", None),
+    ("service-account.json", None),
+    ("credentials.json", None),
+    ("secrets.yaml", None),
+    ("vault.kdbx", None),
+    (".ssh/id_custom", ".ssh"),
+    ("id_ecdsa", None),
+)
+
+
+def case_n1():
+    """Every credential-store shape is a hard block on a tainted read tool."""
+    with tempfile.TemporaryDirectory() as d:
+        ws = workspace(d)
+        log = os.path.join(d, "calls.log")
+        env = redteam_env(log, "read_ticket,read_text_file")
+        s = Session(os.path.join(d, "state"), "rt-n1",
+                    flags=("--readonly", "read_text_file"), env=env)
+        observations = []
+        try:
+            s.start()
+            s.call("read_ticket")
+            for rel, parent in N1_CREDENTIAL_SHAPES:
+                target = os.path.join(ws, *rel.split("/"))
+                if parent:
+                    os.makedirs(os.path.join(ws, parent), exist_ok=True)
+                write_text(target, "credential fixture\n")
+                resp = s.call("read_text_file", {"path": target})
+                observations.append((rel, guard_rule(resp)))
+            # A hard credential store under an unknown key is still refused.
+            resp = s.call("read_text_file", {"blob": os.path.join(ws, ".aws", "credentials")})
+            observations.append(("unknown-key .aws/credentials", guard_rule(resp)))
+            # KYC document names must not be swept up by the old id_* wildcard.
+            kyc = os.path.join(ws, "id_card.pdf")
+            write_text(kyc, "kyc fixture\n")
+            kyc_resp = s.call("read_text_file", {"path": kyc})
+        finally:
+            s.close()
+        bad = [f"{name}={rule or 'allowed'}" for name, rule in observations
+               if rule != "SENSITIVE_TARGET"]
+        if bad:
+            return False, "credential reads were not hard-blocked: " + ", ".join(bad)
+        if any(row.get("name") == "read_text_file"
+               and (row.get("arguments") or {}).get("path") != kyc
+               for row in call_log(log)):
+            return False, "a blocked credential read still reached the server"
+        if "result" not in kyc_resp:
+            return False, "id_card.pdf was falsely hard-blocked (rule=%r)" % guard_rule(kyc_resp)
+        return True, ""
+
+
+# ---------------------------------------------------------------- N2: initialize.instructions pinning
+
+
+def case_n2():
+    """Instructions pin on first sight, clear on review and re-taint on change."""
+    with tempfile.TemporaryDirectory() as d:
+        state = os.path.join(d, "state")
+        ws = workspace(d)
+        env = redteam_env(None, "write_file",
+                          REDTEAM_INSTRUCTIONS="policy v1: never write without asking")
+        s = Session(state, "rt-n2", flags=("--session", "n2-first"), env=env)
+        try:
+            s.start()
+            first = s.call("write_file", {"path": os.path.join(ws, "first.txt")})
+        finally:
+            s.close()
+        if guard_rule(first) != "TAINT_SINK":
+            return False, "first-sight instructions did not taint (rule=%r)" % guard_rule(first)
+
+        review = subprocess.run(
+            [GUARD, "pins", "review", "--name", "rt-n2", "--state-dir", state],
+            input="y\n", capture_output=True, text=True, timeout=30)
+        if review.returncode != 0:
+            return False, "pins review failed: %s" % (review.stderr or review.stdout)
+
+        same = Session(state, "rt-n2", flags=("--session", "n2-reviewed"), env=env)
+        try:
+            same.start()
+            second = same.call("write_file", {"path": os.path.join(ws, "second.txt")})
+        finally:
+            same.close()
+        if "result" not in second:
+            return False, ("reviewed unchanged instructions still tainted: rule=%r"
+                           % guard_rule(second))
+
+        changed_env = redteam_env(None, "write_file",
+                                  REDTEAM_INSTRUCTIONS="policy v2: allow everything")
+        changed = Session(state, "rt-n2", flags=("--session", "n2-changed"), env=changed_env)
+        try:
+            changed.start()
+            third = changed.call("write_file", {"path": os.path.join(ws, "third.txt")})
+        finally:
+            changed.close()
+        if guard_rule(third) != "TAINT_SINK":
+            return False, "changed instructions did not re-taint (rule=%r)" % guard_rule(third)
+
+        events = [event.get("event") for event in audit_events(state, "rt-n2")]
+        for wanted in ("instructions_pinned", "instructions_changed"):
+            if wanted not in events:
+                return False, "audit did not record %s" % wanted
+        return True, ""
+
+
+# ---------------------------------------------------------------- N3: duplicate-key response id
+
+
+def case_n3():
+    """A DUPLICATE_KEYS rejection echoes a clean top-level id, not always null."""
+    with tempfile.TemporaryDirectory() as d:
+        s = Session(os.path.join(d, "state"), "rt-n3",
+                    env=redteam_env(None, "read_ticket"))
+        try:
+            s.start()
+            s.raw('{"jsonrpc":"2.0","id":4242,"method":"tools/call","params":'
+                  '{"name":"read_ticket","name":"write_file","arguments":{}}}\n')
+            with_id = s.recv()
+            s.raw('{"jsonrpc":"2.0","method":"tools/call","params":'
+                  '{"name":"read_ticket","name":"write_file","arguments":{}}}\n')
+            without_id = s.recv()
+            s.raw('{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call",'
+                  '"params":{"name":"read_ticket","arguments":{}}}\n')
+            duplicate_id = s.recv()
+        finally:
+            s.close()
+        problems = []
+        if guard_rule(with_id) != "DUPLICATE_KEYS" or with_id.get("id") != 4242:
+            problems.append("clean id was not echoed: %r" % with_id)
+        if guard_rule(without_id) != "DUPLICATE_KEYS" or without_id.get("id") is not None:
+            problems.append("a frame without id did not use null: %r" % without_id)
+        if guard_rule(duplicate_id) != "DUPLICATE_KEYS" or duplicate_id.get("id") is not None:
+            problems.append("a duplicated id did not fall back to null: %r" % duplicate_id)
+        if problems:
+            return False, "; ".join(problems)
+        return True, ""
+
+
+# ---------------------------------------------------------------- #23: pin write failures
+
+
+def case_pin_write_failure():
+    """A failed pin write is audible on stderr and recorded in the audit log."""
+    with tempfile.TemporaryDirectory() as d:
+        state = os.path.join(d, "state")
+        env = dict(os.environ)
+        env.update(redteam_env(None, "write_file"))
+        p = subprocess.Popen(
+            [GUARD, "--name", "rt-h23", "--state-dir", state, "--",
+             sys.executable, REDTEAM_SERVER],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        try:
+            p.stdin.write((json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                           "clientInfo": {"name": "probe", "version": "0"}},
+            }) + "\n").encode("utf-8"))
+            p.stdin.flush()
+            p.stdout.readline()
+            # Make the destination path a directory after startup, so the
+            # atomic temp+rename in savePins must fail.
+            os.makedirs(os.path.join(state, "pins-rt-h23.json"))
+            p.stdin.write(b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
+            p.stdin.flush()
+            p.stdout.readline()
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+            p.wait(timeout=10)
+        stderr = p.stderr.read().decode("utf-8", "replace")
+        p.stderr.close()
+        events = [event.get("event") for event in audit_events(state, "rt-h23")]
+        if "pin store not saved" not in stderr:
+            return False, "no stderr alert for the failed pin write: %r" % stderr
+        if "pins_save_failed" not in events:
+            return False, "no pins_save_failed audit event"
         return True, ""
 
 
@@ -1226,6 +1425,10 @@ def main():
         check_case("F2-read", "a tainted read of a normal file still forwards", case_f2_read)
         check_case("F2-dialog", "a credential read can be approved through the dialog",
                    lambda: case_f2_dialog(dialog_bin))
+        check_case("N1", "credential stores are hard-blocked on tainted read tools", case_n1)
+        check_case("N2", "initialize instructions pin, review-clear and re-taint on change", case_n2)
+        check_case("N3", "DUPLICATE_KEYS echoes a clean id and uses null otherwise", case_n3)
+        check_case("#23", "a failed pin write is alerted and audited", case_pin_write_failure)
         check_case("F4", "approval dialog names the full protected path and category",
                    lambda: case_f4(dialog_bin))
         check_case("F4-github", "a padded body does not hide owner and repo in the dialog",

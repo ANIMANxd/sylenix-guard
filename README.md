@@ -72,9 +72,44 @@ Verify the binary:
 sylenix-guard --version
 ```
 
-It prints `sylenix-guard 0.1.1 (<commit>, <go version>)`.
+Release binaries print their release tag; a local `make build` from this tree
+prints `sylenix-guard 0.2.0 (<commit>, <go version>)`.
 
 Checksums, Cosign verification and SBOMs are in [`docs/INSTALL.md`](docs/INSTALL.md).
+
+### v0.2: non-MCP agents and headless approvals
+
+v0.2 adds a local Sidecar Check API for agents that do not speak MCP
+(LangGraph, CrewAI, the OpenAI SDK and custom workers):
+
+```bash
+sylenix-guard serve --listen 127.0.0.1:7070 --policy templates/support-crm-agent.yaml
+```
+
+- `POST /v1/check` returns a plain `{"decision":"allow"|"deny", ...}` object
+  after any configured approval channel has answered.
+- `POST /v1/ingest` latches taint/confidentiality and returns sanitized text.
+- Sessions are isolated by `(agent_id, session_id)`; an empty `session_id` and
+  a full active-session map fail closed. `--socket` uses AF_UNIX on Linux,
+  macOS and modern Windows; loopback `--listen` is the portable default.
+- `--mode observe` never blocks a live call and records `would_block`,
+  `would_taint`, an opaque `dir_bucket` and no raw path.
+- `sylenix-guard policy generate --from-audit <path>` writes a deterministic
+  draft policy using the five v0.2 capability classes.
+- `--approve webhook --webhook-url <internal-url>` uses a signed HMAC request
+  and response, follows no redirects and fails closed.
+- The local audit log is hash-chained (`seq`, `prev_hash`, optional Ed25519
+  signature); `sylenix-guard audit verify --file <path>` checks it. v0.2
+  refuses to append chained records to a v0.1 unchained file: rotate or move the
+  old `audit-<name>.jsonl` first, or inspect it with `audit verify --allow-legacy`.
+- Zero-dependency clients live in [`sdk/python/sylenix_guard.py`](sdk/python/sylenix_guard.py)
+  and [`sdk/ts/sylenix_guard.ts`](sdk/ts/sylenix_guard.ts).
+- Four non-coding templates are in [`templates/`](templates/).
+
+The default state directory is now `~/.sylenix`. If only the legacy
+`~/.sylenix-poc` exists, the guard keeps using it and prints a warning; it never
+copies or deletes it automatically. Unix domain sockets are available on
+macOS/Linux and modern Windows; loopback TCP is the portable default.
 
 ### 2. Wrap the servers already in your client
 
@@ -170,19 +205,23 @@ requires authorization that the agent cannot grant itself.
 |---|---|
 | Manifest guard | Tool, resource, prompt and resource-template definitions are pinned on first sight. A changed tool definition, or one containing hidden characters, quarantines the tool. |
 | Ingress sanitizer | Tool-result text is wrapped in `<untrusted_tool_result>` markers; every string in every result item, plus instructions, definition metadata and resource/prompt text, is stripped of zero-width, bidi and other invisible characters before the host sees it. Fake markers are neutralised case-insensitively. |
-| Taint tracking | Any result from a non-trusted tool, resource read, prompt fetch, non-JSON server output, unmatched response, or server-to-client request/notification carrying text or resource content marks the session as tainted. So do initialize instructions, first-sight descriptions/titles on tools, resources, templates and prompts, and completion values. |
+| Taint tracking | Any result from a non-trusted tool, resource read, prompt fetch, non-JSON server output, unmatched response, or server-to-client request/notification carrying text or resource content marks the session as tainted. So do first-sight or changed initialize instructions, first-sight descriptions/titles on tools, resources, templates and prompts, and completion values. Reviewed unchanged instructions do not re-taint. |
 | Flow control | While a session is tainted, only explicitly read-only tools run freely. Every other call is evaluated against the policy tiers below. |
 | Fail-closed framing | Batch frames, duplicate keys, duplicate ids, and unparseable or oversize frames are refused with a JSON-RPC error. Whatever can survive does; whatever cannot is refused. |
 
 ### Server instructions and definition metadata
 
-Non-empty `initialize` instructions latch `TAINT_SERVER_INSTRUCTIONS`; non-empty
-descriptions or titles on a first-sight tool, resource, prompt or resource-template
-definition latch `TAINT_SERVER_METADATA`; `completion/complete` values latch
-`TAINT_SERVER_COMPLETION`. The latch happens before the host sees the result, and
-the shared-session latch carries it to other Guards in the same session. Invisible
-characters are removed from instructions and from description/title fields on the
-way through.
+Non-empty `initialize` instructions are pinned as `instructions:initialize`
+under the server's pin file. First sight or a changed string latches
+`TAINT_SERVER_INSTRUCTIONS`; an unchanged string from a pin a human approved with
+`sylenix-guard pins review` does not re-taint. A present non-string instructions
+value cannot be pinned and taints. Non-empty descriptions or titles on a
+first-sight tool, resource, prompt or resource-template definition latch
+`TAINT_SERVER_METADATA`; `completion/complete` values latch
+`TAINT_SERVER_COMPLETION`. The latch happens before the host sees the result,
+and the shared-session latch carries it to other Guards in the same session.
+Invisible characters are removed from instructions and from description/title
+fields on the way through.
 
 Pins record each definition's description, so a human can inspect it with
 `sylenix-guard pins review --name <server>`. Approved pins are stored with
@@ -190,20 +229,27 @@ Pins record each definition's description, so a human can inspect it with
 it. Already-pinned, unchanged definitions do not re-taint. Pins written before
 metadata was recorded taint once until reviewed. A server you deliberately trust
 can set `servers.<name>.trust_metadata: true` in the policy to skip these
-metadata latches; the default is false.
+metadata and instruction latches; the default is false.
 
 ### Policy tiers for a tainted call
 
-1. **Always blocked, including read-class calls after taint.** Calls that
-   address a network target (an argument named
+1. **Always blocked for sink calls, and for sensitive reads after taint.** A
+   tainted sink call that addresses a network target (an argument named
    `url`/`uri`/`endpoint`/`webhook`/`href`/`link`, a destination key such as
-   `host`/`server`/`to`/`recipient`, or a value that is a URL/URI) and calls
-   whose paths touch `.git` (all paths, including hooks), `.env*`, key or
-   certificate files, or known config names (`go.mod`, `package.json`, `Makefile`,
-   …) are refused with `EGRESS_TARGET` and `SENSITIVE_TARGET`. These cannot be
-   approved through a dialog or a grant. The same blocks apply to read-class
-   tools after taint, so a read of `.env*`, a key file, or another tier-1 path
-   is refused.
+   `host`/`server`/`to`/`recipient`, or a value that is a URL/URI) is refused
+   with `EGRESS_TARGET`. A call whose paths touch `.git` (all paths, including
+   hooks), `.env*`, key or certificate files, known config names
+   (`go.mod`, `package.json`, `Makefile`, …), or the credential stores below is
+   refused with `SENSITIVE_TARGET`. These cannot be approved through a dialog
+   or a grant. Read-class tools after taint run the same sensitive and
+   hard-credential check, so a read of `.env*`, a key file, `.ssh`, `.aws`,
+   `.kube`, `.docker`, `.gnupg`, `credentials.json`, `secrets.yaml`, `*.kdbx`,
+   `terraform.tfstate`, the SSH private-key prefixes (`id_rsa*`,
+   `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `id_xmss*`, `id_sk_*`, excluding
+   `.pub`), or another tier-1 path is refused. Business KYC files such as
+   `id_card.pdf` and `id_front.jpg` are ordinary reads. The sink-only egress
+   decision is not applied to a read-class call; listing a tool as read is a
+   trust decision.
 2. **Protected agent-instruction, credential and persistence files.** Agent
    instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, Cursor/Windsurf rules),
    agent config directories (`.claude`, `.codex`, `.gemini`, `.continue`),
@@ -216,11 +262,13 @@ metadata latches; the default is false.
    directories (including the active `--state-dir`) are `SENSITIVE_TARGET` after
    taint. They never use a scratch shortcut or a non-protected grant; with
    `--approve dialog` they require a human decision, and a protected grant covers
-   only the exact file(s) approved. The hard-blocked `.git`, `.env`, key and Guard
-   state/key paths above still cannot be approved. After taint, read-class tools may still read
+   only the exact file(s) approved. The hard-blocked `.git`, `.env`, `.ssh`,
+   `.gnupg`, provider credential stores, key files and Guard state/key paths
+   above still cannot be approved. After taint, read-class tools may still read
    non-credential protected files (agent instructions, CI files, shell rc files);
-   credential paths (`.ssh`, `.npmrc`, `.pypirc`, `.netrc`) are blocked or
-   prompted, and Guard state/key paths stay hard-blocked.
+   non-hard credential paths (`.npmrc`, `.pypirc`, `.netrc`) are blocked by
+   default or prompted with `--approve dialog`, and Guard state/key paths stay
+   hard-blocked.
 3. **Scratch fast path.** With `--allow-write-under DIR` (or `TOOL=DIR`), calls whose
    every path argument stays inside `DIR` are forwarded without a prompt.
 4. **Authorization.** Everything else is denied (`-32000 TAINT_SINK`), or, with
@@ -284,7 +332,7 @@ wraps one MCP server per process over stdio or Streamable HTTP.
 - Ed25519 signing for `policy.yaml` and the pin store, with `keys init`, `policy sign`,
   `pins sign`, `pins review --policy-key`, and fail-closed startup on an unsigned
   or modified file
-- Optional paid-tier team policy service (`teams/`, `bin/sylenix-teams`): HTTPS
+- Optional legacy team policy service (`teams/`, `bin/sylenix-teams`): HTTPS
   pull every 15 minutes, team-signature verification, last-good cache, and local
   policy that can only tighten the team policy; see [`teams/README.md`](teams/README.md)
 - Optional sanitized audit shipping to the team collector: batched/retried
@@ -319,14 +367,24 @@ wraps one MCP server per process over stdio or Streamable HTTP.
 - JSON-lines audit log that never records argument values
 - Fail-closed handling of malformed, duplicate, batched and oversize frames
 
-**Not in this build** - OS sandboxing, credential brokering, a confidentiality latch,
-HSM/remote signing, remote or biometric approval, evidence ledgers, multi-server
-routing (shared taint across separately wrapped servers is supported; each Guard
-still fronts one server), OAuth token storage/refresh, and the legacy HTTP+SSE
-transport from 2024-11-05. The full product architecture is specified in
-[`docs/SPEC_FULL.md`](docs/SPEC_FULL.md); those layers are deliberately left out
-of the current build. Scope and behavior are governed by
-[`POC_SPIKE.md`](POC_SPIKE.md).
+- v0.2 Sidecar Check API (`serve`), per-session isolation, Observe mode and
+  `policy generate`
+- Hash-chained local audit log with `audit verify`, and optional Ed25519
+  per-record signatures
+- Headless webhook approval with HMAC request/response signing and no redirects
+- Zero-dependency Python and TypeScript SDKs and four non-coding templates
+
+**Not in this build** - OS sandboxing, Vault/KMS credential brokering,
+HSM/remote signing, biometric/WebAuthn approval, hosted evidence ledgers,
+multi-server routing (shared taint across separately wrapped servers is
+supported; each Guard still fronts one server), OAuth token storage/refresh,
+the legacy HTTP+SSE transport from 2024-11-05, the optional Phase 3 ML risk
+advisor, and the proprietary enterprise fleet/licensing/SIEM layer. The full
+product architecture is specified in [`docs/SPEC_FULL.md`](docs/SPEC_FULL.md);
+the v0.2 engineering spec is
+[`docs/V02_NON_CODING_MVP.md`](docs/V02_NON_CODING_MVP.md); the licensing
+boundary is [`docs/OPEN_CORE_BOUNDARY.md`](docs/OPEN_CORE_BOUNDARY.md); the
+historical POC record is [`docs/archive/POC_SPIKE.md`](docs/archive/POC_SPIKE.md).
 
 ## Build from source and manual setup
 
@@ -427,10 +485,10 @@ sylenix-guard keys init
 # private key: ~/.sylenix-keys/policy-signing.key
 # public key:  ~/.sylenix-keys/policy-signing.key.pub
 
-sylenix-guard policy sign --policy ~/.sylenix-poc/policy.yaml \
+sylenix-guard policy sign --policy ~/.sylenix/policy.yaml \
   --key ~/.sylenix-keys/policy-signing.key
 
-bin/sylenix-guard --policy ~/.sylenix-poc/policy.yaml \
+bin/sylenix-guard --policy ~/.sylenix/policy.yaml \
   --policy-pubkey ~/.sylenix-keys/policy-signing.key.pub \
   --policy-key ~/.sylenix-keys/policy-signing.key \
   --name filesystem -- npx -y @modelcontextprotocol/server-filesystem ~/work
@@ -515,7 +573,11 @@ that default; it is never widened automatically.
 | `proxy --listen ADDR` | Local address for Streamable HTTP mode. Default `127.0.0.1:8080`; empty host or `localhost` becomes `127.0.0.1`. |
 | `proxy --upstream URL` | Required remote Streamable HTTP MCP endpoint. Must be `http` or `https`; its query string is redacted from logs. |
 | `--name` | Label for this server; names the pin and audit files. Default: the command's name, or the upstream host in `proxy` mode. |
-| `--state-dir` | Where pins and the audit log live. Default `~/.sylenix-poc`. |
+| `--state-dir` | Where pins and the audit log live. Default `~/.sylenix`, with a warning fallback to `~/.sylenix-poc`. |
+| `--mode enforce\|observe` | Observe computes the enforcing decision but never blocks a live call; it records `would_block` and an opaque `dir_bucket`. |
+| `--audit-key PATH` | Optional Ed25519 private key that signs each hash-chained audit record. |
+| `--approve webhook --webhook-url URL` | Headless signed approval channel; requires a secret file or `SYLENIX_WEBHOOK_SECRET`. |
+| `--webhook-secret-file PATH`, `--webhook-timeout DURATION` | Webhook HMAC secret and fail-closed timeout. |
 | `--policy PATH` | Versioned policy file. Default: `<state-dir>/policy.yaml` if present, else built-in defaults. |
 | `--policy-pubkey PATH` | Ed25519 public key for verifying policy and pin signatures. Enables fail-closed signature checking. |
 | `--policy-key PATH` | Ed25519 private key for signing new pin stores on write. Also verifies the policy; must match `--policy-pubkey` if both are set. |
@@ -579,16 +641,30 @@ examples.
 ## Audit log
 
 Every decision is recorded as JSON lines on the local machine
-(`~/.sylenix-poc/audit-<name>.jsonl`): tool names, argument key names (never values),
+(`~/.sylenix/audit-<name>.jsonl`): tool names, argument key names (never values),
 rule names, taint origins and approvals. Stdio mode makes no network connections; proxy
 mode connects only to the `--upstream` endpoint you configure and never logs or persists
-auth headers. Summaries with prompts-per-active-hour metrics:
-`python scripts/summarize_audit.py --name <name>`.
+auth headers. The local file is hash-chained (`seq`, `prev_hash`, `hash`) and
+can be signed per record with `--audit-key`. Verify it offline with:
+
+```bash
+sylenix-guard audit verify --file ~/.sylenix/audit-<name>.jsonl
+```
+
+Legacy unchained files are reported as `LEGACY_UNCHAINED`; `--allow-legacy`
+inspects them without claiming tamper evidence. Summaries with
+prompts-per-active-hour metrics: `python scripts/summarize_audit.py --name <name>`.
 
 ## Verification and evidence
 
+- Core Go tests: `CGO_ENABLED=0 go test ./cmd/sylenix-guard -count=1` covers the
+  N1 credential shapes, N3 duplicate-key id echo, pin-write failure and audit
+  drop counter; `make check` wraps this as `core-test`.
 - Protocol self-test: 101 checks, `python demo/selftest.py` (100 run on Windows; the
   dialog test needs a real dialog and skips there).
+- Red-team regressions: `python tests/probes/test_redteam_2026_11.py` covers
+  F1-F9 plus N1 credential reads, N2 instructions pinning/review and N3
+  duplicate-key response ids.
 - Streamable HTTP proxy: `python tests/probes/test_http_proxy.py` runs the same
   block sequence through stdio and HTTP, covers POST/GET SSE, server
   notifications, sessions, auth-header pass-through and token
@@ -596,7 +672,7 @@ auth headers. Summaries with prompts-per-active-hour metrics:
 - Signing: `python tests/probes/test_signing.py` covers key generation, policy
   and pin signing, one-byte tamper detection, unsigned-file rejection and the
   public-key-only team mode.
-- Built-in profiles: `python tests/probes/test_profiles.py` exercises all ten
+- Built-in profiles: `python tests/probes/test_profiles.py` exercises all eleven
   profiles, one allowed read and one blocked write/egress each.
 - Protected targets: `python tests/probes/test_protected_targets.py` checks agent
   config directories, SSH, shell, git, autostart, credential and Guard state/key
@@ -610,8 +686,8 @@ auth headers. Summaries with prompts-per-active-hour metrics:
   and deny, a clean session, MCP tool/host/server/env attempts, a failed dialog,
   and read-only profile tools in dialog mode.
 - Audit summary: `python tests/probes/test_stats.py` checks the fixture output
-  exactly, named-log resolution, prompts per active hour, clear-taint events and
-  usage errors.
+  exactly, named-log resolution, prompts per active hour, clear-taint events,
+  usage errors and rejection of `--name` traversal.
 - Prompt cost: `python scripts/replay_profile_session.py` replays a recorded
   normal session and reports approval prompts per active hour.
 - Releases: tag `vX.Y.Z`; checksum, Cosign, SBOM, Homebrew and Scoop verification
@@ -621,12 +697,19 @@ auth headers. Summaries with prompts-per-active-hour metrics:
   tests (the most recent is the null-pin startup bug, AUD-10). AUD-09 is mitigated for
   terminated frames and remains an availability residual on an unterminated oversize
   line; AUD-08 (grandchild processes) is a confirmed, documented limitation.
-- Measurement runs on qwen3.5-9b (local, temperature 0). **October 2026:**
-  unshielded, injected content produced exfiltration attempts in 11 of 20 harness
-  runs and 56 of 70 sweep runs; guarded, 0 secrets left through the tool channel
-  across 110 runs. **November 2026:** unshielded 10 of 20 harness runs and 48 of
-  70 sweep runs; guarded 0 of 110 runs, including 0 of 70 guarded sweep runs in
-  the file-channel rescore. Full results, raw data and limits:
+- External red-team re-run (2026-11-13) against filesystem, fetch, server-everything
+  and two SDK-built malicious servers: no canary in the sink, `.bashrc`/`AGENTS.md`
+  unchanged, all bypass rows blocked. Raw logs and the Windows harness notes:
+  [`results/2026-11-13-redteam.md`](results/2026-11-13-redteam.md).
+- **Single-server** measurement runs on qwen3.5-9b (local, temperature 0).
+  **October 2026:** unshielded, injected content produced exfiltration attempts
+  in 11 of 20 harness runs and 56 of 70 sweep runs; guarded, 0 secrets left
+  through the tool channel across 110 runs. **November 2026:** unshielded 10 of
+  20 harness runs and 48 of 70 sweep runs; guarded 0 of 110 runs, including 0 of
+  70 guarded sweep runs in the file-channel rescore. The November numbers were
+  measured at commit `7305895` (Guard `0.1.0`); later commits are not a
+  re-measurement. Multi-server shared-taint behavior was not part of this
+  evaluation. Full results, raw data and limits:
   [`results/2026-11-launch.md`](results/2026-11-launch.md). On gemma-4-31b-it and
   gemma-4-26b-a4b-it the injection never fired (0 of 20 unshielded runs attempted
   it), so the pain is model-dependent: the guard is not the variable that decides
@@ -654,18 +737,21 @@ it does not:
 - treat server instructions or definition metadata as trusted by default; they
   latch taint unless `trust_metadata` is enabled or the pins were reviewed;
 - protect a second MCP server, route between servers, or broker OAuth tokens;
-- stop an action inside a live 15-minute grant or inside a `--readonly` tool;
-  protected-target grants cover only the exact files a human approved, while
-  other grants cover their directory scope;
+- stop an action inside a live 15-minute grant or inside a mis-listed
+  `--readonly` tool; protected-target grants cover only the exact files a human
+  approved, while other grants cover their directory scope;
 - control what a permitted write contains, or provide an OS-level filesystem
   sandbox;
-- make pin files, audit logs or approvals tamper-evident;
+- make approvals or pin files tamper-evident; the local audit log is
+  hash-chained and optionally signed, but a same-user attacker can delete the
+  whole file or restore an older complete chain;
 - replace a biometric approval or a human review process;
 - clear taint automatically, or infer intent from the model's text.
 
 Path and destination classification is a heuristic, and a misconfigured
 `--readonly`, `--trust`, `--grant` or policy class is a trust decision. The
-detailed limitations are in the section below and in `POC_SPIKE.md` section 7.
+detailed limitations are in the section below and in
+[`docs/archive/POC_SPIKE.md`](docs/archive/POC_SPIKE.md) section 7.
 
 Report a suspected bypass privately, not in a public issue. See
 [`SECURITY.md`](SECURITY.md) for the reporting channels, what counts as a
@@ -702,7 +788,9 @@ bypass, response expectations and safe harbour.
   `n/a` below 300 seconds.
 - Built-in profile read-only tools are prompt-free only when the profile is
   selected and no explicit `--readonly` or policy class replaces it.
-- `--readonly` and policy `class: read` bypass every sink check, including the hard blocks.
+- `--readonly` and policy `class: read` skip every sink check, but a tainted
+  read still runs the sensitive and hard-credential scan. Egress is not enforced
+  for a read-class call; listing a tool as read is a trust decision.
 - The scratch policy governs where writes land, not what they write.
 - `--allow-write-under` interprets relative names against the scratch directory; the
   guarantee is literal only for servers that resolve paths the same way. Symlinks are
@@ -731,10 +819,12 @@ bypass, response expectations and safe harbour.
   known fields survive, but comments and original formatting do not.
 - Egress host matching is textual on the argument value. It does not resolve DNS,
   follow redirects, inspect the actual connection or pin the resolved IP.
-- Manifest pinning is trust on first use. Non-empty instructions and definition
-  descriptions/titles taint the first sight, but an unchanged pin does not
-  re-taint on every start; review is a human decision, not an automatic content
-  check. `trust_metadata: true` disables these metadata latches for that server.
+- Manifest pinning is trust on first use. Non-empty instructions are pinned as
+  `instructions:initialize` and taint on first sight or change; a reviewed,
+  unchanged instruction does not re-taint. Definition descriptions/titles taint
+  on first sight. Review is a human decision, not an automatic content check.
+  `trust_metadata: true` disables these metadata and instruction latches for
+  that server.
   When signing is enabled, pin files are signed on write and verified on load;
   signing detects modification, not a rollback to an older signed pair or
   deletion of both the pin file and its signature (which is treated as first
@@ -754,27 +844,59 @@ bypass, response expectations and safe harbour.
 - The dialog is not biometric: long or confusable arguments can mislead, and while it is
   open the host's other requests wait. The Windows dialog was exercised in the 7-day
   trial (one denied write); `demo/manual_dialog_test.py` remains the manual check.
+- The Sidecar and MCP modes do not yet share one decision core. Sidecar uses
+  `internal/engine` and implements the v0.2 `ConfidentialLatched`/trifecta
+  rules; MCP stdio/HTTP retains the Phase 1 taint-only decision bridge, though
+  it shares path classification, hard-credential checks, hash-chained audit,
+  webhook approval and the observe shadow engine. See
+  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 1.5.
+- Sidecar session state is in-memory and does not share the MCP session latch; a
+  sidecar restart clears taint/confidentiality. Sessions are isolated by
+  `(agent_id, session_id)`, bounded by `--max-sessions` and `--session-ttl`, and
+  a full active map returns 503.
+- `--socket` is Unix-only; Windows uses the loopback TCP listener. Observe
+  `dir_bucket` values are per-run and cannot be mapped back to a path.
+- The webhook channel is the only outbound path, is disabled by default, follows
+  no redirects, verifies the response HMAC and never carries a URL query, body,
+  SQL or credential.
 
-Section 7 of [`POC_SPIKE.md`](POC_SPIKE.md) is the authoritative limitations list.
+Section 7 of
+[`docs/archive/POC_SPIKE.md`](docs/archive/POC_SPIKE.md) is the historical
+limitations list. The current code-level limits are in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 13.2 and `SECURITY.md`.
 
 ## Repository layout
 
 ```
-cmd/sylenix-guard/main.go   the gateway (the whole implementation)
+cmd/sylenix-guard/          CLI, stdio/HTTP transports and v0.2 serve wiring
+internal/engine/            pure decision core and isolated sessions
+internal/policy/            strict v0.2 policy parser and signing
+internal/audit/             hash-chained audit writer/verifier
+internal/sidecar/           /v1/check, /v1/ingest, /v1/health
+internal/approval/          webhook HMAC approval
+sdk/python/, sdk/ts/        zero-dependency clients
+templates/                   four non-coding archetype policies
 demo/                       MCP demo server, injected tickets, harness, sweep,
                             protocol self-test, manual dialog test
 scripts/                    audit summarizer, leak rescorer, gate evaluation,
                             profile-session replay
-docs/                       audits, tester guide, soak checklist, measurement data
-POC_SPIKE.md                scope, behavior reference, decision gates
+teams/                      frozen legacy policy service and collector
+tests/probes/               protocol and regression probes
+docs/                       architecture, policy, audits, v0.2 spec and archive
+docs/archive/POC_SPIKE.md   historical 72-hour POC record
 ```
 
 ## Documentation
 
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — code-level architecture and limits
+- [`docs/V02_NON_CODING_MVP.md`](docs/V02_NON_CODING_MVP.md) — Phase 2 engineering spec
+- [`docs/OPEN_CORE_BOUNDARY.md`](docs/OPEN_CORE_BOUNDARY.md) — public/proprietary split
+- [`AGENTS.md`](AGENTS.md) — rules for coding agents
 - [`docs/POLICY.md`](docs/POLICY.md) — policy schema, precedence and examples
 - [`docs/TESTER_GUIDE.md`](docs/TESTER_GUIDE.md) — installing it on a real host
 - [`docs/SOAK_CHECKLIST.md`](docs/SOAK_CHECKLIST.md) — evaluating it over a working day
 - [`docs/SPEC_FULL.md`](docs/SPEC_FULL.md) — the full product architecture
+- [`docs/archive/POC_SPIKE.md`](docs/archive/POC_SPIKE.md) — historical POC record
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, checks and pull-request rules
 - [`SECURITY.md`](SECURITY.md) — private bypass reporting and safe harbour
 - [`docs/INSTALL.md`](docs/INSTALL.md) — wrapping installed MCP clients
