@@ -87,6 +87,42 @@ v0.2 adds a local Sidecar Check API for agents that do not speak MCP
 sylenix-guard serve --listen 127.0.0.1:7070 --policy templates/support-crm-agent.yaml
 ```
 
+**Try the Python integration.** Leave Guard running. From the repository root
+in a second terminal, run `python sdk/python/support_demo.py` with Python 3.
+No packages or API keys are needed. The [example](sdk/python/support_demo.py)
+reads a synthetic ticket and checks a simulated email. With the command above
+you should see the read allowed and the email denied. No email is sent.
+
+For an existing agent, place [sylenix_guard.py](sdk/python/sylenix_guard.py)
+beside your Python entry point. Wrap each tool call as shown in the example.
+Keep the same agent and session IDs throughout one conversation and use a
+fresh session ID for each new conversation. Match the server and tool names
+to your policy. Only execute after `check()` succeeds, then pass the tool
+result through `ingest()` before returning its sanitized text to the model.
+Stop on denial or sidecar failure. The SDK does not intercept other calls.
+
+**After a sidecar restart**, `serve` verifies and streams its local audit
+chain before listening. It restores taint and confidentiality for sessions
+seen within the idle TTL, keyed by agent and session ID. Recovery cannot
+clear a restriction. If active sessions exceed the configured limit, startup
+fails. Use a dedicated state directory and server name with one writer.
+
+Missing, empty or rotated logs start fresh. Guard cannot detect a removed
+suffix of complete records without an independent checkpoint. If the log is
+incomplete, the session expired, or a call was interrupted, pause the agent.
+Discard its context or re-ingest all relevant prior results before continuing.
+The audit log contains no tool results. Recovery time scales with log size.
+
+Startup checks the last audit record and its newline before appending. With
+`--audit-key` it also checks the last signature against that key. Use a new
+log when enabling or rotating signing keys. Preserve a damaged log unchanged
+and run `sylenix-guard audit verify --file PATH` to check the full chain.
+Supply `--pubkey PATH` to verify signatures. Enforcing sidecar checks and
+ingests return HTTP 503 if the configured audit writer reports an error.
+
+If your CRM updates tickets by ID, see [CRM updates by ticket ID](docs/POLICY.md#crm-updates-by-ticket-id)
+before using the template's file-based write rules.
+
 - `POST /v1/check` returns a plain `{"decision":"allow"|"deny", ...}` object
   after any configured approval channel has answered.
 - `POST /v1/ingest` latches taint/confidentiality and returns sanitized text.
@@ -760,6 +796,10 @@ bypass, response expectations and safe harbour.
 
 ## Known limitations
 
+- The sidecar checks filesystem aliases even in ordinary argument values.
+  A customer ID resolving to a protected credential directory such as
+  `.ssh` is denied. Run Guard from a controlled working directory.
+
 - Coverage is one MCP server per process. Host built-in tools, attachments and pasted
   text never pass through the gateway. Taint can be shared across the servers of one
   client through `SYLENIX_SESSION`; separate clients are separate sessions, and this
@@ -851,8 +891,8 @@ bypass, response expectations and safe harbour.
   it shares path classification, hard-credential checks, hash-chained audit,
   webhook approval and the observe shadow engine. See
   [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 1.5.
-- Sidecar session state is in-memory and does not share the MCP session latch; a
-  sidecar restart clears taint/confidentiality. Sessions are isolated by
+- Sidecar sessions use an in-memory map rebuilt from the sidecar audit log
+  on startup. They do not share the MCP session latch. Sessions are isolated by
   `(agent_id, session_id)`, bounded by `--max-sessions` and `--session-ttl`, and
   a full active map returns 503.
 - `--socket` is Unix-only; Windows uses the loopback TCP listener. Observe

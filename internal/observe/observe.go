@@ -26,6 +26,8 @@ func (r *Recorder) Record(obs engine.Observation) {
 	sort.Strings(keys)
 	_ = r.Audit.Write(audit.Record{
 		"event":         "observe",
+		"tainted":       obs.Tainted,
+		"confidential":  obs.Confidential,
 		"mode":          "observe",
 		"agent_id":      obs.AgentID,
 		"session_id":    obs.SessionID,

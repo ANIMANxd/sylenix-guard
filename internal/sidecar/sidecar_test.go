@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ANIMANxd/sylenix-guard/internal/audit"
 	"github.com/ANIMANxd/sylenix-guard/internal/engine"
 )
 
@@ -42,6 +44,28 @@ func post(t *testing.T, url, body string) (int, map[string]any) {
 	var out map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	return resp.StatusCode, out
+}
+
+func TestUnavailableAuditFailsClosed(t *testing.T) {
+	w, err := audit.Open(filepath.Join(t.TempDir(), "audit.jsonl"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := New(Config{Engine: engine.New(engine.Config{}, nil), Audit: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(sc.Handler())
+	defer srv.Close()
+	for _, endpoint := range []string{"check", "ingest"} {
+		code, _ := post(t, srv.URL+"/v1/"+endpoint, `{"agent_id":"a","session_id":"s","tool":"get_ticket"}`)
+		if code != 503 {
+			t.Fatalf("%s returned %d with failed audit", endpoint, code)
+		}
+	}
 }
 
 func TestCheckIsolationEmptySessionAndStrictJSON(t *testing.T) {

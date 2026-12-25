@@ -3,12 +3,51 @@
 package audit
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestRestartRejectsDamagedFinalRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	w, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(Record{"event": "check"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, damaged := range map[string][]byte{
+		"missing delimiter": raw[:len(raw)-1],
+		"modified event":    bytes.Replace(raw, []byte("check"), []byte("other"), 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, damaged, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if w, err := Open(path, nil); err == nil {
+				w.Close()
+				t.Fatal("writer accepted damaged tail")
+			}
+			if err := Verify(path, nil); err == nil {
+				t.Fatal("verifier accepted damaged tail")
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, damaged) {
+				t.Fatal("evidence changed")
+			}
+		})
+	}
+}
 
 func TestRestartContinuityAndVerify(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -80,6 +119,19 @@ func TestSignedAndTruncatedTail(t *testing.T) {
 	}
 	if err := Verify(path, nil); err != nil {
 		t.Fatal(err)
+	}
+	resumed, err := Open(path, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed.Close()
+	_, otherKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := Open(path, otherKey); err == nil {
+		other.Close()
+		t.Fatal("accepted a tail signed by a different key")
 	}
 	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
 	_, _ = f.WriteString("{\"seq\":2")

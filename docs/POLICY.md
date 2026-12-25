@@ -24,6 +24,44 @@ entry uses that entry; otherwise the requested name must exist in `servers`.
 The file is read once at startup and is not watched. It can be signed with an
 Ed25519 detached signature; see [Signing policy and pins](#signing-policy-and-pins).
 
+## CRM updates by ticket ID
+
+Choose the policy by how the tool actually writes data.
+
+- **Local files.** Keep `write_scoped` in the [support template](../templates/support-crm-agent.yaml)
+  when the tool writes to the supplied file path. Replace each directory
+  placeholder with the intended absolute directory. After an untrusted read,
+  a write outside that scope needs approval or is denied.
+- **CRM API.** A ticket ID cannot establish directory scope. Copy the template
+  to `crm-api.yaml` and replace the two write entries under
+  `servers.support-crm-agent.tools` with the following entries, removing
+  their `allow_paths` lists. Keep the other tools and the egress policy.
+
+```yaml
+      update_ticket:
+        class: write_high_impact
+      add_note:
+        class: write_high_impact
+```
+
+Validate the edited file and start with approvals disabled for testing.
+
+```sh
+sylenix-guard policy validate crm-api.yaml
+sylenix-guard serve --policy crm-api.yaml --approve deny
+```
+
+Check and ingest the ticket read first. In the same session, an update
+after that untrusted read should now be denied. To request approval instead,
+restart with `--approve webhook`, `--webhook-url` and `--webhook-secret-file`
+pointing to your internal approval service and its secret file. Repeat the
+read and ingest after restarting. Each update needs a fresh signed decision.
+
+**Keep record permissions in the CRM.** A clean session can allow a
+high-impact call before untrusted content enters the session. The approval
+request omits the raw ticket ID. Check the user's rights to the specific
+record in your application on every call, even after Guard allows it.
+
 ## Signing policy and pins
 
 Signing protects against an agent or local process changing `policy.yaml` or

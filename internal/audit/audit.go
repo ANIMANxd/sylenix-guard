@@ -65,6 +65,9 @@ func (w *Writer) resume() error {
 	if err != nil {
 		return err
 	}
+	if len(data) == 0 || data[len(data)-1] != '\n' {
+		return fmt.Errorf("incomplete audit tail: missing newline")
+	}
 	lines := bytes.Split(bytes.TrimRight(data, "\r\n"), []byte("\n"))
 	var last Record
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -81,12 +84,26 @@ func (w *Writer) resume() error {
 		return fmt.Errorf("corrupt audit tail")
 	}
 	seq, ok := last["seq"].(float64)
-	if !ok || seq < 1 {
+	if !ok {
 		return ErrLegacyUnchained
+	}
+	if seq < 1 || seq >= 1<<53 || float64(uint64(seq)) != seq {
+		return fmt.Errorf("invalid audit tail sequence")
+	}
+	prev, _ := last["prev_hash"].(string)
+	if !validHash(prev) || (seq == 1 && prev != genesisHash()) {
+		return fmt.Errorf("invalid audit tail previous hash")
 	}
 	hash, ok := last["hash"].(string)
 	if !ok || !validHash(hash) {
 		return fmt.Errorf("corrupt audit tail hash")
+	}
+	var pub ed25519.PublicKey
+	if w.signKey != nil {
+		pub = w.signKey.Public().(ed25519.PublicKey)
+	}
+	if err := verifyRecord(last, pub); err != nil {
+		return fmt.Errorf("audit tail: %w", err)
 	}
 	w.seq = uint64(seq) + 1
 	w.prev = hash
@@ -182,6 +199,37 @@ func (w *Writer) Close() error {
 
 // Verify checks the entire chain and optional signatures.
 func Verify(path string, pub ed25519.PublicKey) error {
+	return verifyStream(path, pub, nil)
+}
+
+// Replay validates the opened chain before startup completes. Callers must
+// discard all reconstructed state on error, even after successful callbacks.
+func (w *Writer) Replay(visit func(Record) error) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.seq == 1 {
+		return nil
+	}
+	var pub ed25519.PublicKey
+	if w.signKey != nil {
+		pub = w.signKey.Public().(ed25519.PublicKey)
+	}
+	next, prev := uint64(1), genesisHash()
+	err := verifyStream(w.path, pub, func(rec Record) error {
+		next++
+		prev = rec["hash"].(string)
+		return visit(rec)
+	})
+	if err != nil {
+		return err
+	}
+	if next != w.seq || prev != w.prev {
+		return fmt.Errorf("audit changed during recovery")
+	}
+	return nil
+}
+
+func verifyStream(path string, pub ed25519.PublicKey, visit func(Record) error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -189,6 +237,12 @@ func Verify(path string, pub ed25519.PublicKey) error {
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 10<<20)
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if atEOF && len(data) > 0 && !bytes.Contains(data, []byte{'\n'}) {
+			return 0, nil, fmt.Errorf("incomplete audit tail: missing newline")
+		}
+		return bufio.ScanLines(data, atEOF)
+	})
 	wantSeq := uint64(1)
 	prev := genesisHash()
 	lineNo := 0
@@ -211,37 +265,22 @@ func Verify(path string, pub ed25519.PublicKey) error {
 			}
 			return fmt.Errorf("line %d: invalid seq", lineNo)
 		}
-		if uint64(seq) != wantSeq {
+		if seq != float64(wantSeq) {
 			return fmt.Errorf("line %d: invalid seq", lineNo)
 		}
 		gotPrev, _ := rec["prev_hash"].(string)
 		if gotPrev != prev {
 			return fmt.Errorf("line %d: prev_hash mismatch", lineNo)
 		}
-		gotHash, _ := rec["hash"].(string)
-		canonical := Record{}
-		for k, v := range rec {
-			if k == "hash" || k == "sig" {
-				continue
-			}
-			canonical[k] = v
+		if err := verifyRecord(rec, pub); err != nil {
+			return fmt.Errorf("line %d: %w", lineNo, err)
 		}
-		raw, err := json.Marshal(canonical)
-		if err != nil {
-			return fmt.Errorf("line %d: cannot canonicalize", lineNo)
-		}
-		sum := sha256.Sum256(raw)
-		if gotHash != hex.EncodeToString(sum[:]) {
-			return fmt.Errorf("line %d: hash mismatch", lineNo)
-		}
-		if pub != nil {
-			sigText, _ := rec["sig"].(string)
-			sig, err := base64.StdEncoding.DecodeString(sigText)
-			if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, sum[:], sig) {
-				return fmt.Errorf("line %d: signature invalid", lineNo)
+		prev = rec["hash"].(string)
+		if visit != nil {
+			if err := visit(rec); err != nil {
+				return fmt.Errorf("line %d: %w", lineNo, err)
 			}
 		}
-		prev = gotHash
 		wantSeq++
 	}
 	if err := sc.Err(); err != nil {
@@ -249,6 +288,33 @@ func Verify(path string, pub ed25519.PublicKey) error {
 	}
 	if seen == 0 {
 		return fmt.Errorf("audit file is empty")
+	}
+	return nil
+}
+
+func verifyRecord(rec Record, pub ed25519.PublicKey) error {
+	gotHash, _ := rec["hash"].(string)
+	canonical := Record{}
+	for k, v := range rec {
+		if k == "hash" || k == "sig" {
+			continue
+		}
+		canonical[k] = v
+	}
+	raw, err := json.Marshal(canonical)
+	if err != nil {
+		return fmt.Errorf("cannot canonicalize")
+	}
+	sum := sha256.Sum256(raw)
+	if gotHash != hex.EncodeToString(sum[:]) {
+		return fmt.Errorf("hash mismatch")
+	}
+	if pub != nil {
+		sigText, _ := rec["sig"].(string)
+		sig, err := base64.StdEncoding.DecodeString(sigText)
+		if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, sum[:], sig) {
+			return fmt.Errorf("signature invalid")
+		}
 	}
 	return nil
 }

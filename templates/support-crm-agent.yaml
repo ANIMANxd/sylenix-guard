@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Support/CRM archetype. Review before signing; replace any placeholder path.
+# The scoped writes below assume file-backed tickets. After an untrusted
+# read, a ticket ID alone cannot prove directory scope. API-only updates
+# need approval or are denied. Never invent a path to satisfy the policy.
 version: 1
 approval: dialog
 spotlight: true

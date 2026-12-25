@@ -126,6 +126,12 @@ sylenix-guard serve --socket /run/sylenix/guard.sock
   idle TTL. Only sessions idle past the TTL are evicted. If the map is full of
   active sessions, the request fails closed with HTTP 503, never by evicting a
   live session.
+- **Sidecar restart recovery:** Before accepting requests, stream the existing
+  verified audit chain. Merge taint and confidentiality monotonically for
+  each active agent/session using recorded timestamps and the configured idle
+  TTL. Never replay tool calls or store their content. Reject invalid history
+  and overflow at startup. Enforcing checks and ingests must fail closed if
+  their audit write fails. A new or empty log has no recovery history.
 
 ### 3.2 Endpoints
 

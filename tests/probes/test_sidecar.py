@@ -49,10 +49,11 @@ def wait_port(port, proc):
     raise RuntimeError("serve did not listen")
 
 
-def start(extra=()):
+def start(extra=(), cwd=None):
     port = free_port()
     cmd = [GUARD, "serve", "--listen", f"127.0.0.1:{port}", "--policy", POLICY, *extra]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    cmd[0] = os.path.abspath(GUARD)
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     wait_port(port, p)
     return p, port
 
@@ -111,8 +112,31 @@ def case_workflow_and_isolation():
         p.wait(timeout=5)
 
 
-def case_session_limit():
-    p, port = start(("--max-sessions", "1"))
+def case_protected_alias():
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, ".ssh")
+        alias = os.path.join(tmp, "case123")
+        os.mkdir(target)
+        p, port = start(("--state-dir", tmp), cwd=tmp)
+        try:
+            body = check_body("a", "case", "get_customer", {"customer_id": "case123"})
+            code, out = post(port, "/v1/check", body)
+            check("ordinary ID allowed", code == 200 and out.get("decision") == "allow")
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(target, alias)
+            else:
+                os.symlink(target, alias)
+            code, out = post(port, "/v1/check", body)
+            check("new credential alias denied", code == 200 and out.get("decision") == "deny"
+                  and out.get("rule") == "SENSITIVE_TARGET")
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+
+
+def case_session_limit(state):
+    p, port = start(("--max-sessions", "1", "--state-dir", state))
     try:
         code, out = post(port, "/v1/check", check_body("a", "one", "get_ticket"))
         check("first session fits", code == 200, out)
@@ -123,11 +147,27 @@ def case_session_limit():
         p.wait(timeout=5)
 
 
+def case_occupied_port():
+    with tempfile.TemporaryDirectory() as state, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        addr = f"127.0.0.1:{listener.getsockname()[1]}"
+        result = subprocess.run(
+            [GUARD, "serve", "--listen", addr, "--policy", POLICY, "--state-dir", state],
+            capture_output=True, timeout=10)
+        check("occupied port reports a listen error without a panic",
+              result.returncode == 1 and b"cannot listen:" in result.stderr
+              and b"panic:" not in result.stderr)
+
+
 def main():
     if not os.path.exists(GUARD):
         sys.exit("build first")
+    case_occupied_port()
+    case_protected_alias()
     case_workflow_and_isolation()
-    case_session_limit()
+    with tempfile.TemporaryDirectory() as state:
+        case_session_limit(state)
     print(f"\n{passed} passed, {len(failed)} failed")
     sys.exit(1 if failed else 0)
 

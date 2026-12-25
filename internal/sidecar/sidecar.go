@@ -52,7 +52,39 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Mode == "" {
 		cfg.Mode = "enforce"
 	}
-	return &Server{cfg: cfg, started: cfg.Now()}, nil
+	started := cfg.Now()
+	if cfg.Audit != nil {
+		err := cfg.Audit.Replay(func(rec audit.Record) error {
+			switch rec["event"] {
+			case "check", "ingest", "observe":
+			default:
+				return nil
+			}
+			agent, _ := rec["agent_id"].(string)
+			session, _ := rec["session_id"].(string)
+			raw, _ := rec["ts"].(string)
+			ts, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				return fmt.Errorf("invalid session timestamp")
+			}
+			taint, okT := rec["tainted"].(bool)
+			conf, okC := rec["confidential"].(bool)
+			if !okT || !okC {
+				if rec["event"] != "observe" {
+					return fmt.Errorf("missing session state")
+				}
+				// Older observations omitted both latches. Never infer a clean session.
+				taint, conf = true, true
+			}
+			return cfg.Engine.RestoreSession(agent, session, engine.SessionState{
+				Tainted: taint, Confidential: conf, LastSeen: ts,
+			}, started)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("audit log recovery: %w", err)
+		}
+	}
+	return &Server{cfg: cfg, started: started}, nil
 }
 
 // Handler returns the HTTP handler. It is useful for tests.
@@ -201,22 +233,25 @@ func (s *Server) check(w http.ResponseWriter, r *http.Request) {
 		resp.Decision, resp.Rule, resp.Reason = "allow", "APPROVAL_GRANTED", "approved"
 	}
 	if s.cfg.Mode != "observe" {
-		s.record(map[string]any{
+		if err := s.record(map[string]any{
 			"event": "check", "agent_id": req.AgentID, "principal_id": req.PrincipalID,
 			"session_id": req.SessionID, "server": req.Server, "tool": req.Tool,
 			"decision": resp.Decision, "rule": resp.Rule, "tainted": resp.Tainted,
 			"confidential": resp.Confidential, "classes": resp.Classes,
 			"arg_keys": dec.ArgKeys,
-		})
+		}); err != nil {
+			writeDecision(w, http.StatusServiceUnavailable, decisionResponse{Decision: "deny", Rule: "AUDIT_UNAVAILABLE"})
+			return
+		}
 	}
 	writeDecision(w, http.StatusOK, resp)
 }
 
-func (s *Server) record(fields map[string]any) {
+func (s *Server) record(fields map[string]any) error {
 	if s == nil || s.cfg.Audit == nil {
-		return
+		return nil
 	}
-	_ = s.cfg.Audit.Write(audit.Record(fields))
+	return s.cfg.Audit.Write(audit.Record(fields))
 }
 
 func (s *Server) approve(ctx context.Context, req checkRequest, dec engine.Decision) (bool, string, error) {
@@ -266,11 +301,14 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	s.record(map[string]any{
+	if err := s.record(map[string]any{
 		"event": "ingest", "agent_id": req.AgentID, "principal_id": req.PrincipalID,
 		"session_id": req.SessionID, "server": req.Server, "tool": req.Tool,
 		"tainted": st.Tainted, "confidential": st.Confidential,
-	})
+	}); err != nil {
+		http.Error(w, "audit unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tainted":      st.Tainted,
 		"confidential": st.Confidential,

@@ -10,6 +10,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GUARD = os.environ.get("SYLENIX_GUARD") or os.path.join(
@@ -106,9 +107,61 @@ def run_case(filename, server, read_tool, sensitive_tool, high_tool, egress_tool
         proc.wait(timeout=5)
 
 
+def support_workflow():
+    """Check routine work and separate path-scoped writes from CRM API calls."""
+    sys.path.insert(0, os.path.join(ROOT, "sdk", "python"))
+    from sylenix_guard import Guard, GuardDenied
+
+    server = "support-crm-agent"
+    session = ("support", "case-1", server)
+    with tempfile.TemporaryDirectory() as tmp:
+        notes = Path(tmp) / "notes"
+        notes.mkdir()
+        template = Path(ROOT, "templates", server + ".yaml").read_text(encoding="utf-8")
+        policy = Path(tmp) / "policy.yaml"
+        policy.write_text(template.replace("<FILL_ALLOWED_DIR>", notes.as_posix()), encoding="utf-8")
+        port = free_port()
+        proc = subprocess.Popen([
+            GUARD, "serve", "--listen", f"127.0.0.1:{port}", "--state-dir", tmp,
+            "--policy", str(policy), "--name", server, "--approve", "deny",
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            wait_port(port, proc)
+            guard = Guard(f"http://127.0.0.1:{port}")
+            for tool, args in [
+                ("search_tickets", {"query": "delivery status"}),
+                ("get_ticket", {"ticket_id": "T1"}),
+                ("get_customer", {"customer_id": "C1"}),
+                ("add_note", {"path": str(notes / "T1.txt"), "note": "Reviewed"}),
+                ("update_ticket", {"path": str(notes / "T1.json"), "status": "open"}),
+            ]:
+                try:
+                    guard.check(*session, tool, args)
+                except GuardDenied:
+                    check(f"routine {tool} allowed", False)
+                    return
+                result = guard.ingest(*session, tool, "Synthetic tool result")
+                check(f"routine {tool} allowed and ingested", result.get("tainted") is True)
+
+            for label, tool, args in [
+                ("ID-only update", "update_ticket", {"ticket_id": "T1", "status": "open"}),
+                ("out-of-scope note", "add_note", {"path": str(Path(tmp) / "outside.txt")}),
+            ]:
+                try:
+                    guard.check(*session, tool, args)
+                except GuardDenied as exc:
+                    check(f"{label} denied", exc.rule in ("TAINT_SINK", "APPROVAL_DENIED"))
+                else:
+                    check(f"{label} denied", False)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
 def main():
     if not os.path.exists(GUARD):
         sys.exit("build first")
+    support_workflow()
     for case in CASES:
         run_case(*case)
     print(f"\n{passed} passed, {len(failed)} failed")

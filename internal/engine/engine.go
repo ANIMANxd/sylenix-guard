@@ -167,6 +167,8 @@ type SessionState struct {
 
 // Observation is the privacy-preserving shadow record for observe mode.
 type Observation struct {
+	Tainted      bool
+	Confidential bool
 	AgentID      string
 	SessionID    string
 	Server       string
@@ -270,6 +272,34 @@ func (e *Engine) SessionCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return len(e.sessions)
+}
+
+// RestoreSession merges verified startup records without refreshing their
+// idle timestamps. A late response may add restrictions but never clear one.
+func (e *Engine) RestoreSession(agent, session string, st SessionState, startup time.Time) error {
+	if strings.TrimSpace(agent) == "" || strings.TrimSpace(session) == "" {
+		return ErrEmptySession
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if startup.Sub(st.LastSeen) > e.cfg.SessionIdleTTL {
+		return nil
+	}
+	key := sessionKey(agent, session)
+	cur := e.sessions[key]
+	if cur == nil {
+		if len(e.sessions) >= e.cfg.MaxSessions {
+			return ErrSessionLimit
+		}
+		cur = &SessionState{}
+		e.sessions[key] = cur
+	}
+	if st.LastSeen.After(cur.LastSeen) {
+		cur.LastSeen = st.LastSeen
+	}
+	cur.Confidential = cur.Confidential || st.Confidential
+	cur.Tainted = cur.Tainted || st.Tainted || cur.Confidential
+	return nil
 }
 
 // SetSessionState seeds a session's latches. It is used by the stdio observe
@@ -452,14 +482,16 @@ func (e *Engine) Observe(req Request) (Decision, error) {
 		return dec, err
 	}
 	obs := Observation{
-		AgentID:    req.AgentID,
-		SessionID:  req.SessionID,
-		Server:     req.Server,
-		Tool:       req.Tool,
-		WouldBlock: dec.Outcome != Allow,
-		WouldRule:  dec.Rule,
-		Classes:    dec.Classes,
-		ArgKeys:    dec.ArgKeys,
+		Tainted:      dec.Tainted,
+		Confidential: dec.Confidential,
+		AgentID:      req.AgentID,
+		SessionID:    req.SessionID,
+		Server:       req.Server,
+		Tool:         req.Tool,
+		WouldBlock:   dec.Outcome != Allow,
+		WouldRule:    dec.Rule,
+		Classes:      dec.Classes,
+		ArgKeys:      dec.ArgKeys,
 	}
 	for _, t := range dec.Targets {
 		if t.Kind == "destination" {

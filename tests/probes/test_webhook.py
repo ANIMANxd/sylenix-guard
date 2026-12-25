@@ -50,6 +50,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         STATE["targets"] = req.get("targets", [])
+        STATE["ticket_private"] = b"synthetic-ticket-731" not in raw
         ts = self.headers.get("X-Sylenix-Timestamp", "")
         nonce = self.headers.get("X-Sylenix-Nonce", "")
         expected = hmac.new(SECRET, (ts + "\n" + nonce + "\n").encode() + raw,
@@ -109,6 +110,12 @@ servers:
         class: read_untrusted
       get_customer:
         class: read_sensitive
+      update_ticket:
+        class: write_scoped
+        allow_paths:
+          - "<FILL_ALLOWED_DIR>"
+      add_note:
+        class: write_high_impact
       send_email:
         class: write_high_impact
       notify:
@@ -146,7 +153,7 @@ def main():
         port = free_port()
         proc = subprocess.Popen([
             GUARD, "serve", "--listen", f"127.0.0.1:{port}", "--policy", policy,
-            "--name", "webhook-agent", "--approve", "webhook",
+            "--name", "webhook-agent", "--approve", "webhook", "--state-dir", d,
             "--webhook-url", f"http://127.0.0.1:{mock_port}/approve",
             "--webhook-secret-file", secret,
         ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -164,6 +171,17 @@ def main():
             code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@example.com"}))
             check("signed webhook allow forwards", code == 200 and out.get("decision") == "allow", out)
             check("webhook request HMAC verifies", STATE["request_hmac_ok"] is True, STATE)
+
+            # An ID is not a filesystem scope. Require a fresh decision each time.
+            for tool in ("update_ticket", "add_note"):
+                for decision in ("allow", "deny"):
+                    STATE.update(decision=decision, mode="signed", request_hmac_ok=False,
+                                 ticket_private=False)
+                    body = check_body("t", tool, {"ticket_id": "synthetic-ticket-731"})
+                    code, out = post(port, "/v1/check", body)
+                    check(f"ID-only {tool} honors signed {decision}",
+                          code == 200 and out.get("decision") == decision
+                          and STATE["request_hmac_ok"] and STATE["ticket_private"])
 
             STATE.update(decision="allow", mode="signed")
             code, out = post(port, "/v1/check", check_body("t", "notify",

@@ -180,7 +180,8 @@ func runServeCommand(args []string) int {
 			_ = os.Chmod(*socket, 0o600)
 		}
 	} else {
-		addr, err := normalizeListenAddr(*listen)
+		var addr string
+		addr, err = normalizeListenAddr(*listen)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "sylenix-guard serve:", err)
 			return 2

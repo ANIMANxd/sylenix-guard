@@ -1035,9 +1035,13 @@ These are observations about the current tree, not changes.
     the Python probes; a future refactor can route it through the same engine.
 32. **`make check` is POSIX-shell dependent on Windows.** `fmt` uses `test`,
     and `summary-test` uses `tr` and `diff`.
-33. **Sidecar session state is in-memory.** A sidecar restart clears taint and
-    confidentiality; there is no shared session latch for `/v1/check`. The map
-    is bounded (default 10,000, 24h idle TTL) and a full active map is 503.
+33. **Sidecar recovery depends on the local audit chain.** Before serving,
+    replay verified events within the idle TTL into the bounded in-memory
+    map (default 10,000, 24h). Merge restrictions by agent and session
+    without refreshing timestamps. Earlier observe rows lacking latch flags
+    restore both restrictions conservatively. Invalid history or overflow
+    prevents startup. A full live map returns 503. Missing history cannot
+    restore state. MCP latches remain separate.
 34. **Windows sidecar sockets use AF_UNIX, not a separate named-pipe API.**
     `--socket` works on modern Windows through Go's Unix-socket support; older
     Windows builds should use loopback `--listen`.

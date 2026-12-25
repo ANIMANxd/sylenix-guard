@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GUARD = os.environ.get("SYLENIX_GUARD") or os.path.join(
@@ -48,11 +49,11 @@ def wait_port(port, proc):
     raise RuntimeError("serve did not listen")
 
 
-def start(state):
+def start(state, mode="observe"):
     port = free_port()
     proc = subprocess.Popen([
         GUARD, "serve", "--listen", f"127.0.0.1:{port}", "--policy", POLICY,
-        "--state-dir", state, "--mode", "observe",
+        "--state-dir", state, "--mode", mode,
     ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     wait_port(port, proc)
     return proc, port
@@ -75,10 +76,61 @@ def rows(path):
     return [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
 
 
+def ingest_customer(port):
+    body = json.dumps(dict(agent_id="a", session_id="s", server="support-crm-agent",
+                           tool="get_customer", content="synthetic")).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/ingest", data=body,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)["confidential"]
+
+
+def crash_recovery(state):
+    path = Path(state) / "audit-support-crm-agent.jsonl"
+    proc, port = start(state, "enforce")
+    try:
+        check("confidential before kill", ingest_customer(port))
+        check("email blocked before kill", check_call(port, "s", "send_email")["decision"] == "deny")
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+    before = path.read_bytes()
+    check("both acknowledged records survived kill", len(rows(path)) == 2)
+    proc, port = start(state, "enforce")
+    try:
+        result = check_call(port, "s", "get_ticket")
+        check("restart restores both latches", result["tainted"] and result["confidential"])
+        check("email blocked before re-ingest", check_call(port, "s", "send_email")["decision"] == "deny")
+        other = check_call(port, "unrelated", "get_ticket")
+        check("unrelated session stays clean", not other["tainted"] and not other["confidential"])
+        check("re-ingest restores confidentiality", ingest_customer(port))
+        check("email blocked after re-ingest", check_call(port, "s", "send_email")["decision"] == "deny")
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+    intact = path.read_bytes()
+    check("kill and restart preserve audit chain", intact.startswith(before) and len(rows(path)) == 7
+          and run(["audit", "verify", "--file", str(path)]).returncode == 0)
+    result = run(["serve", "--listen", f"127.0.0.1:{free_port()}", "--policy", POLICY,
+                  "--state-dir", state, "--max-sessions", "1"])
+    check("lowered capacity refuses startup without dropping an active session",
+          result.returncode == 2 and "session limit" in result.stderr and path.read_bytes() == intact)
+    for label, damaged in [("modified history", intact.replace(b'"ingest"', b'"other"', 1)),
+                           ("missing newline", intact[:-1]), ("partial JSON", intact[:-12]),
+                           ("modified tail", intact.rstrip()[:-1] + b',"extra":1}\n')]:
+        path.write_bytes(damaged)
+        check(f"verify rejects {label}", run(["audit", "verify", "--file", str(path)]).returncode == 1)
+        result = run(["serve", "--listen", f"127.0.0.1:{free_port()}", "--policy", POLICY,
+                      "--state-dir", state])
+        check(f"startup rejects {label} without changing evidence",
+              result.returncode == 2 and "audit log" in result.stderr and path.read_bytes() == damaged)
+
+
 def main():
     if not os.path.exists(GUARD):
         sys.exit("build first")
     with tempfile.TemporaryDirectory() as d:
+        crash_recovery(os.path.join(d, "crash"))
         state = os.path.join(d, "state")
         proc, port = start(state)
         try:

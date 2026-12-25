@@ -30,6 +30,27 @@ func testEngine(t *testing.T) *Engine {
 	return New(cfg, func() time.Time { return now })
 }
 
+func TestRestoreSessionBoundsAndMonotonicity(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	e := New(Config{MaxSessions: 1, SessionIdleTTL: time.Hour}, func() time.Time { return now })
+	restore := func(agent string, age time.Duration, sensitive bool) error {
+		return e.RestoreSession(agent, "same", SessionState{Confidential: sensitive, LastSeen: now.Add(-age)}, now)
+	}
+	if restore("expired", time.Hour+1, true) != nil || e.SessionCount() != 0 {
+		t.Fatal("expired session restored")
+	}
+	if restore("live", time.Hour, true) != nil || restore("live", time.Minute, false) != nil {
+		t.Fatal("active session missing")
+	}
+	if restore("other", 0, false) != ErrSessionLimit {
+		t.Fatal("recovery must reject overflow")
+	}
+	st, err := e.Session("live", "same")
+	if err != nil || !st.Tainted || !st.Confidential {
+		t.Fatal("later clean record or overflow lost restrictions")
+	}
+}
+
 func TestCleanAndTaintedSink(t *testing.T) {
 	e := testEngine(t)
 	req := Request{AgentID: "a", SessionID: "t1", Tool: "send_email", Arguments: map[string]any{}}

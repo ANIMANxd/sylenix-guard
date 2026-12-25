@@ -30,6 +30,12 @@ before using a cached copy. The service does not parse or validate the YAML; a
 signed but malformed policy is rejected by every Guard, which keeps its last
 good policy.
 
+One server process coordinates reads and publications across both file
+replacements. Use one process per data directory. A crash between replacements
+can still leave a mismatched pair, which the service refuses to serve.
+A failed file write or rename returns HTTP 500 (`POLICY_WRITE_FAILED`).
+An invalid signature returns HTTP 400 (`BAD_SIGNATURE`).
+
 ## Serve
 
 ```bash

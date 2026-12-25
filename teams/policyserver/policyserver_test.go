@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,6 +56,47 @@ func TestTokenFileStoresHashesOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConcurrentPolicyPublication(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := policyserver.New(policyserver.Config{
+		DataDir: t.TempDir(), PublicKey: pub,
+		Tokens: map[string]string{"acme": policyserver.HashToken("test-token")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := []byte("version: 1\napproval: deny\n")
+	if err := srv.WriteStored("acme", first, ed25519.Sign(priv, first)); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 12 {
+				if i < 2 {
+					data := append(bytes.Clone(first), '#', byte('a'+i), '\n')
+					if err := srv.WriteStored("acme", data, ed25519.Sign(priv, data)); err != nil {
+						t.Errorf("publish: %v", err)
+						return
+					}
+				} else if _, _, err := srv.ReadStored("acme"); err != nil {
+					t.Errorf("read during publication: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
 }
 
 func TestServerAuthenticatesAndVerifiesSignatures(t *testing.T) {
@@ -108,6 +150,19 @@ func TestServerAuthenticatesAndVerifiesSignatures(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("PUT with wrong token: %d", resp.StatusCode)
+	}
+
+	blocked := srv.PolicyPath("acme") + ".sig.tmp"
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	resp = do(http.MethodPut, "correct-token", body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("storage error reported as HTTP %d", resp.StatusCode)
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
 	}
 
 	tampered := append([]byte(nil), policy...)

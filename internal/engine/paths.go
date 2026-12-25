@@ -483,6 +483,10 @@ func normalizeDrive(p string) string {
 }
 
 func caseInsensitiveFS(root string) bool {
+	// Both the successful probe and the fallback return true on Windows.
+	if runtime.GOOS == "windows" {
+		return true
+	}
 	probe := root
 	for {
 		alt := flipCase(probe)
@@ -499,7 +503,7 @@ func caseInsensitiveFS(root string) bool {
 		}
 		probe = parent
 	}
-	return runtime.GOOS == "windows"
+	return false
 }
 
 func flipCase(p string) string {
@@ -522,19 +526,20 @@ func flipCase(p string) string {
 func isSensitivePath(p string) bool { return isSensitivePathWithPatterns(p, nil) }
 
 func isSensitivePathWithPatterns(p string, extra []string) bool {
-	for _, pattern := range append(append([]string{}, defaultSensitivePatterns...), extra...) {
-		if sensitivePatternMatches(pattern, p) {
-			return true
+	p = strings.ToLower(strings.ReplaceAll(stripInvisible(p), `\`, "/"))
+	components := strings.Split(strings.TrimRight(p, "/"), "/")
+	for _, patterns := range [][]string{defaultSensitivePatterns, extra} {
+		for _, pattern := range patterns {
+			if sensitivePatternMatches(pattern, components) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func sensitivePatternMatches(pattern, p string) bool {
+func sensitivePatternMatches(pattern string, components []string) bool {
 	pattern = strings.ToLower(strings.ReplaceAll(pattern, `\`, "/"))
-	p = strings.ToLower(strings.ReplaceAll(stripInvisible(p), `\`, "/"))
-	p = strings.TrimRight(p, "/")
-	components := strings.Split(p, "/")
 	if !strings.Contains(pattern, "/") {
 		for _, c := range components {
 			if ok, err := path.Match(pattern, c); err == nil && ok {
@@ -559,6 +564,10 @@ func isHardSensitivePath(p string, extraDirs []string) bool {
 	canonical := p
 	if resolved, ok := canonicalPath(p); ok {
 		canonical = resolved
+		// An ordinary-looking value can resolve to a credential via a link.
+		if resolved != p && (isHardCredentialPath(resolved) || isSensitivePath(resolved)) {
+			return true
+		}
 	}
 	for _, dir := range extraDirs {
 		if dir != "" && insideDir(dir, canonical) {
@@ -687,10 +696,32 @@ func protectedCanonicalPathWithDirs(p string, extraDirs []string) bool {
 }
 
 func protectedTargetPathWithDirs(p string, extraDirs []string) bool {
-	if canonical, ok := canonicalPath(p); ok {
-		return protectedCanonicalPathWithDirs(canonical, extraDirs)
+	if abs, ok := absoluteNoClean(p); ok {
+		// On Windows a missing simple leaf otherwise walks the entire parent
+		// twice. Check the leaf without following it, then resolve the parent.
+		// Existing entries (including links) and uncertain results still go
+		// through the full resolver. Never reuse a result across calls.
+		if runtime.GOOS == "windows" && simpleLeaf(p) && filepath.IsLocal(p) {
+			if _, err := os.Lstat(abs); os.IsNotExist(err) {
+				if parent, err := evalSymlinks(filepath.Dir(abs)); err == nil {
+					return protectedCanonicalPathWithDirs(filepath.Join(parent, p), extraDirs)
+				}
+			}
+		}
+		if canonical, ok := resolveExistingPrefix(abs); ok {
+			return protectedCanonicalPathWithDirs(canonical, extraDirs)
+		}
 	}
 	return protectedCanonicalPathWithDirs(filepath.Clean(strings.ReplaceAll(p, `\`, "/")), extraDirs)
+}
+
+func simpleLeaf(s string) bool {
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func credentialProtectedCanonicalPathWithDirs(p string, extraDirs []string) bool {

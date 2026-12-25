@@ -68,6 +68,7 @@ type Server struct {
 	logger     *log.Logger
 	sessionKey []byte
 
+	policyMu  sync.RWMutex // protect the policy/signature pair across both renames
 	eventsMu  sync.Mutex
 	historyMu sync.Mutex
 }
@@ -237,6 +238,8 @@ func (s *Server) PolicyPath(team string) string {
 
 // ReadStored returns the stored policy and signature after re-verifying them.
 func (s *Server) ReadStored(team string) ([]byte, []byte, error) {
+	s.policyMu.RLock()
+	defer s.policyMu.RUnlock()
 	policy, err := os.ReadFile(s.PolicyPath(team))
 	if err != nil {
 		return nil, nil, err
@@ -261,6 +264,8 @@ func (s *Server) WriteStored(team string, policy, signature []byte) error {
 	if err := VerifySignature(s.pub, policy, signature); err != nil {
 		return err
 	}
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
 	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
 		return err
 	}
@@ -592,6 +597,13 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, team string) 
 		return
 	}
 	if err := s.WriteStored(team, policy, sig); err != nil {
+		var storageErr *os.PathError
+		var renameErr *os.LinkError
+		if errors.As(err, &storageErr) || errors.As(err, &renameErr) {
+			s.logger.Printf("policy publish failed team=%s reason=storage", team)
+			s.fail(w, http.StatusInternalServerError, "POLICY_WRITE_FAILED", "policy could not be stored")
+			return
+		}
 		s.logger.Printf("policy publish rejected team=%s reason=signature", team)
 		s.fail(w, http.StatusBadRequest, "BAD_SIGNATURE", "policy signature does not verify")
 		return
