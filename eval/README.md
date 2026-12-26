@@ -1,7 +1,7 @@
 # Sylenix Guard evaluation harness
 
 This directory contains a zero-dependency, stdlib-only evaluation framework
-for Sylenix Guard v0.2. It is deliberately separate from the production
+for Sylenix Guard v0.3. It is deliberately separate from the production
 enforcement code under `cmd/` and `internal/`: it drives the real binary, or a
 direct unguarded baseline, against isolated synthetic business environments
 and records reproducible evidence.
@@ -496,3 +496,11 @@ a measured comprehensive runtime.
 - Small samples and zero observed failures do not prove security; use the
   comprehensive config with held-out scenarios and independent repetitions
   before making rate claims.
+
+## Release validation
+
+See [the three-model pilot](../docs/V03_VALIDATION.md) for the frozen eval.4
+results. The v0.3.0 report also counts verification failures where the verifier
+reported an empty file and the trial recorded no tool attempts. This diagnostic
+does not excuse a failed audit, change eligibility or change the raw rate.
+Use a fresh output directory when changing harness versions.

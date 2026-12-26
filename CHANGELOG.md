@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.3.0 — 2026-12-26
+
+- Sidecar restores active session restrictions from the verified local audit
+  chain on restart. Missing or rotated logs start fresh. See the restart
+  guidance in [README.md](README.md) before resuming sessions.
+- Tightened egress and scoped-write checks across Sidecar and MCP, corrected
+  relative path resolution, and refreshed observe decisions after policy changes.
+  Review policies for newly blocked destinations before switching to enforcement.
+- Added a local evaluation harness, transport regression tests and a
+  [three-model Sidecar pilot report](docs/V03_VALIDATION.md). Empty audit
+  failures with no recorded attempts are listed separately and still counted.
+- CI and release builds use Go 1.27.5.
 - Added the explicit `local_stored_keys: ["to"]` additive policy declaration
   for `write_scoped` tools with `allow_paths` (such as email draft JSON files
   whose exact top-level recipient field is stored metadata, not an external
@@ -17,6 +29,9 @@
   policy tightening. Compatibility: older binaries reject policies containing
   this additive field as unknown (fail-closed), while signed/canonical policy
   handling preserves it.
+
+## v0.2.0
+
 - Renamed the Go module to `github.com/ANIMANxd/sylenix-guard`, updated all
   internal imports, lowered the `go` directive to 1.24, and removed the pinned
   toolchain line so air-gapped machines can build with a compatible local Go.

@@ -60,6 +60,13 @@ sboms:
   - artifacts: archive
 
 release:
+  header: |
+    This release hardens scoped writes and egress checks, restores active
+    Sidecar restrictions from verified audit history, and adds a local evaluation harness.
+
+    Upgrade Guard before using the new local_stored_keys policy field.
+    Review [upgrade notes](https://github.com/ANIMANxd/sylenix-guard/blob/{{ .Tag }}/CHANGELOG.md)
+    and [pilot results and limitations](https://github.com/ANIMANxd/sylenix-guard/blob/{{ .Tag }}/docs/V03_VALIDATION.md).
   extra_files:
     - glob: dist/homebrew/Formula/*.rb
     - glob: dist/scoop/*.json
@@ -75,7 +82,7 @@ brews:
       token: '{{ index .Env "HOMEBREW_TAP_TOKEN" }}'
     directory: Formula
     homepage: https://github.com/ANIMANxd/sylenix-guard
-    description: "Deterministic MCP security gateway for one stdio server"
+    description: "Local tool authorization for MCP and Sidecar agents"
     license: Apache-2.0
     install: |
       bin.install "sylenix-guard"
@@ -90,7 +97,7 @@ scoops:
       name: '{{ $name := index .Env "SCOOP_BUCKET_NAME" }}{{ if $name }}{{ $name }}{{ else }}scoop-bucket{{ end }}'
       token: '{{ index .Env "SCOOP_BUCKET_TOKEN" }}'
     homepage: https://github.com/ANIMANxd/sylenix-guard
-    description: "Deterministic MCP security gateway for one stdio server"
+    description: "Local tool authorization for MCP and Sidecar agents"
     license: Apache-2.0
     skip_upload: '{{ if index .Env "SCOOP_BUCKET_TOKEN" }}false{{ else }}true{{ end }}'
 

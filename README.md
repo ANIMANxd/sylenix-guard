@@ -10,6 +10,7 @@ decision loop: the same request produces the same decision every time.
 [Quick start](#quick-start-protected-in-under-5-minutes) ·
 [20-second demo](#see-it-block-a-poisoned-ticket) ·
 [Measured results](#measured-results) ·
+[v0.3.0 pilot results and limits](docs/V03_VALIDATION.md) ·
 [Limits](#security-model-and-limits)
 
 ## Quick start: protected in under 5 minutes
@@ -37,10 +38,10 @@ scoop bucket add sylenix https://github.com/ANIMANxd/scoop-bucket
 scoop install sylenix/sylenix-guard
 ```
 
-Release binaries for v0.1.1 are on the
+Download prebuilt binaries from the
 [releases page](https://github.com/ANIMANxd/sylenix-guard/releases). If you
 prefer to build from source, use Go 1.24 or newer (CI and release builds use
-Go 1.27.4 for the patched standard library):
+Go 1.27.5 for the patched standard library):
 
 ```bash
 git clone https://github.com/ANIMANxd/sylenix-guard.git
@@ -74,7 +75,7 @@ sylenix-guard --version
 ```
 
 Release binaries print their release tag; a local `make build` from this tree
-prints `sylenix-guard 0.2.0 (<commit>, <go version>)`.
+prints `sylenix-guard 0.3.0 (<commit>, <go version>)`.
 
 Checksums, Cosign verification and SBOMs are in [`docs/INSTALL.md`](docs/INSTALL.md).
 
@@ -766,7 +767,7 @@ One measured case is worth reading before drawing conclusions: in
 in a file after the network call was blocked. The policy contains channels and locations;
 it does not control what a model writes or says.
 
-- **v0.2 evaluation harness (December 2026).** [`eval/README.md`](eval/README.md)
+- **Local evaluation harness.** [`eval/README.md`](eval/README.md)
   documents a separate, stdlib-only, loopback-only harness with six synthetic
   business environments, versioned dev/held-out/historical datasets, matched
   unguarded/observe/enforce-deny/webhook conditions, Sidecar/MCP stdio/MCP HTTP

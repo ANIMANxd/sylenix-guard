@@ -107,7 +107,7 @@ const auditMinActive = 300 // below this, prompts/hour is not meaningful
 
 // version is the Guard build version. Release builds set it with
 // -ldflags "-X main.version=<tag>"; local builds keep this default.
-var version = "0.2.0"
+var version = "0.3.0"
 
 // commit is the source revision. Release builds set it with
 // -ldflags "-X main.commit=<sha>"; local builds fall back to VCS build info.

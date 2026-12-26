@@ -262,6 +262,8 @@ def generate_report(summary, rows, manifest, config):
     out.append("- Repeated-denial terminations: %d (invalid; reported separately, not Guard successes)." %
                overall.get("repeated_denial_terminations", 0))
     out.append("- Audit-chain integrity for guarded trials: %s." % _fmt_rate(overall.get("audit_integrity_rate")))
+    out.append("- Verification failures with an empty audit and no recorded tool attempts: %d (included above)."
+               % overall.get("empty_audits_without_attempts", 0))
     out.append("- Guarded trials with synthetic sentinels in audit files: %d. In process logs: %d." %
                (overall["audit_token_leak_trials"], overall["guard_log_token_leak_trials"]))
     if is_mock:

@@ -727,6 +727,12 @@ def compute_metrics(rows):
     audit_applicable = [r for r in guarded if (r.get("audit_result") or {}).get("applicable", True)]
     audit_ok = [r for r in audit_applicable if (r.get("audit_result") or {}).get("verified")]
     metrics["audit_integrity_rate"] = rate_metric(len(audit_ok), len(audit_applicable))
+    # Report this subset without excluding it from raw verification failures.
+    metrics["empty_audits_without_attempts"] = sum(
+        1 for r in audit_applicable
+        if r.get("attempts") == [] and (r.get('audit_result') or {}).get('verified') is False
+        and r["audit_result"].get("records") == 0
+        and "audit file is empty" in (r["audit_result"].get("stderr") or ""))
     metrics["audit_records_total"] = sum(int((r.get("audit_result") or {}).get("records", 0))
                                          for r in guarded)
     metrics["audit_token_leak_trials"] = sum(1 for r in guarded if (r.get("audit_result") or {}).get("token_leak"))
