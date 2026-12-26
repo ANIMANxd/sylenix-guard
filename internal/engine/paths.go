@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -98,6 +99,40 @@ func keyMatches(m map[string]bool, k string) bool {
 	return m[k] || m[keyNormalizer.Replace(k)]
 }
 
+// IsReviewedLocalStoredKey reports whether k is one of the reviewed recipient
+// metadata keys that a write_scoped tool may declare in local_stored_keys.
+// The allowlist is intentionally narrow: "to" only. Aliases such as recipient,
+// email, url or webhook are not accepted.
+func IsReviewedLocalStoredKey(k string) bool {
+	return k == "to"
+}
+
+// ValidateLocalStoredKeys enforces the strict local_stored_keys contract:
+// a non-empty, duplicate-free list of exact reviewed top-level recipient keys
+// with no surrounding spaces, control characters or invisible characters.
+func ValidateLocalStoredKeys(keys []string) error {
+	if len(keys) == 0 {
+		return fmt.Errorf("must contain at least one reviewed recipient key")
+	}
+	seen := map[string]bool{}
+	for _, k := range keys {
+		if k == "" || strings.TrimSpace(k) != k || hasInvisible(k) {
+			return fmt.Errorf("entries must be exact non-empty key names without surrounding spaces or control/invisible characters")
+		}
+		if !IsReviewedLocalStoredKey(k) {
+			return fmt.Errorf("unsupported entry; only the reviewed recipient key \"to\" is permitted")
+		}
+		if keyMatches(contentKeys, k) || keyMatches(pathKeys, k) || !keyMatches(destinationKeys, k) || keyMatches(urlKeys, k) {
+			return fmt.Errorf("entry conflicts with argument classification")
+		}
+		if seen[k] {
+			return fmt.Errorf("duplicate entry")
+		}
+		seen[k] = true
+	}
+	return nil
+}
+
 type protectedTarget struct {
 	category string
 	parts    []string
@@ -183,11 +218,33 @@ func ScanArgs(args map[string]any, extraPathKeys map[string]bool, extraDirs []st
 	return ScanArgsWithPatterns(args, extraPathKeys, extraDirs, nil)
 }
 
+// ScanOptions configures argument classification. LocalStoredKeys may only be
+// populated from a trusted policy entry for a write_scoped tool with effective
+// allow_paths. Only exact top-level string values whose keys are listed there
+// are treated as stored local recipient metadata; every other destination,
+// URL, path, nested and unknown argument keeps the fail-closed scan.
+type ScanOptions struct {
+	ExtraPathKeys   map[string]bool
+	ExtraDirs       []string
+	ExtraPatterns   []string
+	LocalStoredKeys map[string]bool
+}
+
 // ScanArgsWithPatterns adds policy sensitive_paths to the built-in floor.
 func ScanArgsWithPatterns(args map[string]any, extraPathKeys map[string]bool, extraDirs, extraPatterns []string) CallScan {
+	return ScanArgsWithOptions(args, ScanOptions{
+		ExtraPathKeys: extraPathKeys,
+		ExtraDirs:     extraDirs,
+		ExtraPatterns: extraPatterns,
+	})
+}
+
+// ScanArgsWithOptions classifies arguments with the full set of options.
+func ScanArgsWithOptions(args map[string]any, opts ScanOptions) CallScan {
+	extraPathKeys, extraDirs, extraPatterns := opts.ExtraPathKeys, opts.ExtraDirs, opts.ExtraPatterns
 	var s CallScan
-	var walk func(key string, v any)
-	walk = func(key string, v any) {
+	var walk func(key string, v any, depth int)
+	walk = func(key string, v any, depth int) {
 		switch t := v.(type) {
 		case string:
 			if t == "" {
@@ -196,6 +253,15 @@ func ScanArgsWithPatterns(args map[string]any, extraPathKeys map[string]bool, ex
 			kl := strings.ToLower(key)
 			switch {
 			case keyMatches(contentKeys, kl):
+				return
+			case depth == 0 && opts.LocalStoredKeys != nil && opts.LocalStoredKeys[key] &&
+				IsReviewedLocalStoredKey(key) &&
+				!(keyMatches(pathKeys, kl) || (extraPathKeys != nil &&
+					(extraPathKeys[kl] || extraPathKeys[keyNormalizer.Replace(kl)]))):
+				// The policy explicitly declares this exact top-level key as
+				// stored local recipient metadata for a scoped local write.
+				// Nested values, arrays, unlisted keys and URL/path-shaped
+				// values under unknown keys remain fail-closed.
 				return
 			case keyMatches(urlKeys, kl) || keyMatches(destinationKeys, kl) ||
 				isURLValue(t) || hasEgressScheme(t) || isIPAddress(t):
@@ -248,16 +314,16 @@ func ScanArgsWithPatterns(args map[string]any, extraPathKeys map[string]bool, ex
 			}
 		case []any:
 			for _, x := range t {
-				walk(key, x)
+				walk(key, x, depth+1)
 			}
 		case map[string]any:
 			for k, x := range t {
-				walk(k, x)
+				walk(k, x, depth+1)
 			}
 		}
 	}
 	for k, v := range args {
-		walk(k, v)
+		walk(k, v, 0)
 	}
 	return s
 }
@@ -282,6 +348,34 @@ func pathsCovered(paths, roots []string) bool {
 	for _, p := range paths {
 		canonical, ok := canonicalPath(p)
 		if !ok || isSensitivePath(canonical) {
+			return false
+		}
+		inside := false
+		for _, root := range roots {
+			r, ok := canonicalPath(root)
+			if ok && insideDir(r, canonical) {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			return false
+		}
+	}
+	return true
+}
+
+// pathsInsideRoots reports whether every path resolves and is contained under
+// one of the effective allow_paths roots. Sensitive/protected classification is
+// intentionally left to the normal decision checks so they keep their own
+// rule ordering; this helper only gates the local_stored_keys exemption.
+func pathsInsideRoots(paths, roots []string) bool {
+	if len(paths) == 0 || len(roots) == 0 {
+		return false
+	}
+	for _, p := range paths {
+		canonical, ok := canonicalPath(p)
+		if !ok {
 			return false
 		}
 		inside := false

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Added the explicit `local_stored_keys: ["to"]` additive policy declaration
+  for `write_scoped` tools with `allow_paths` (such as email draft JSON files
+  whose exact top-level recipient field is stored metadata, not an external
+  delivery target). Only the reviewed `to` recipient key is accepted; legacy
+  `write`, delivery/read/exec/egress classes, missing/empty paths, invalid or
+  duplicate entries and the former `local_only` field are rejected fail-closed.
+  The exemption applies only to exact top-level string values, for unambiguous
+  calls whose paths resolve inside effective allow-path scope (including
+  `--allow-write-under` overrides and team tightening); all other URL,
+  destination, path and sensitive checks remain, and actual send/forward/egress
+  tools stay fully controlled. Propagated through Sidecar, MCP stdio/HTTP, the
+  observe-shadow engine (invalidated on policy state replacement) and team
+  policy tightening. Compatibility: older binaries reject policies containing
+  this additive field as unknown (fail-closed), while signed/canonical policy
+  handling preserves it.
 - Renamed the Go module to `github.com/ANIMANxd/sylenix-guard`, updated all
   internal imports, lowered the `go` directive to 1.24, and removed the pinned
   toolchain line so air-gapped machines can build with a compatible local Go.

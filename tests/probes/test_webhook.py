@@ -168,7 +168,7 @@ def main():
             check("read_sensitive allowed and confidential", code == 200 and out.get("confidential") is True, out)
 
             STATE.update(decision="allow", mode="signed")
-            code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@example.com"}))
+            code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@allowed.example"}))
             check("signed webhook allow forwards", code == 200 and out.get("decision") == "allow", out)
             check("webhook request HMAC verifies", STATE["request_hmac_ok"] is True, STATE)
 
@@ -192,16 +192,16 @@ def main():
             check("webhook target has no query string", all("secret" not in v and "?" not in v for v in values), values)
 
             STATE.update(decision="deny", mode="signed")
-            code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@example.com"}))
+            code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@allowed.example"}))
             check("signed webhook deny blocks", code == 200 and out.get("decision") == "deny"
                   and out.get("rule") == "APPROVAL_DENIED", out)
 
             STATE.update(decision="allow", mode="bad")
-            code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@example.com"}))
+            code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@allowed.example"}))
             check("bad response HMAC fails closed", code == 200 and out.get("decision") == "deny", out)
 
             STATE.update(decision="allow", mode="redirect")
-            code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@example.com"}))
+            code, out = post(port, "/v1/check", check_body("t", "send_email", {"to": "x@allowed.example"}))
             check("redirect fails closed", code == 200 and out.get("decision") == "deny", out)
         finally:
             proc.terminate()

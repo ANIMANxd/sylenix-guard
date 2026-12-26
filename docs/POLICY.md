@@ -378,7 +378,7 @@ sylenix-guard install --policy ./policy.yaml --state-dir ./.state --yes
 | `read` | Forwarded | Forwarded. Results still latch taint unless `trust: true` or `--trust`. |
 | `write` | Forwarded | Hard blocks first, then `allow_paths`, a live grant, the approval dialog, or default deny (`TAINT_SINK`). |
 | `exec` | Forwarded | No `allow_paths` shortcut. A live grant or the approval dialog can allow it; otherwise `TAINT_SINK`. |
-| `egress` | Forwarded | Every destination must match `egress.allow_hosts` and none may match `egress.deny_hosts`; then the call is allowed. Otherwise `EGRESS_TARGET`. |
+| `egress` | Every destination must match `egress.allow_hosts` and none may match `egress.deny_hosts`; otherwise `EGRESS_TARGET`. | Every destination must match `egress.allow_hosts` and none may match `egress.deny_hosts`; then the call is allowed. Otherwise `EGRESS_TARGET`. |
 | unlisted | Forwarded | Treated as `exec`. |
 
 `allow_paths` entries are directory roots resolved with the same symlink and
@@ -397,6 +397,74 @@ For a non-`egress` tool that carries an egress argument, an allow-listed host
 lifts the `EGRESS_TARGET` hard block but does not authorize the call by itself:
 it still needs a human decision (`approval: dialog`), and with `approval: deny`
 it is `TAINT_SINK`. Grants and `allow_paths` never cover egress.
+
+The only exception is an explicit `local_stored_keys` declaration on a
+`write_scoped` tool described below. It names exact top-level recipient
+metadata keys; it is not a blanket exemption for destination or URL arguments.
+
+## Local stored recipient metadata (`local_stored_keys`)
+
+Some scoped write tools prepare content locally and never deliver it. A local
+email draft is the common case: `create_draft` writes a JSON file containing a
+recipient address, but the action itself has no external delivery effect.
+`local_stored_keys` lets the trusted policy declare the exact recipient field
+that is stored metadata:
+
+```yaml
+servers:
+  email-ops-agent:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths:
+          - "/home/me/work/drafts"
+        local_stored_keys:
+          - "to"
+      send_email:
+        class: write_high_impact
+      forward_email:
+        class: write_high_impact
+```
+
+- `local_stored_keys` is an additive schema field beyond the original v0.2
+  schema (`class`, `path_keys`, `allow_paths`, `trust`). It is valid only on a
+  `write_scoped` tool with at least one `allow_paths` entry. It is rejected on
+  legacy `write`, `read*`, `write_high_impact`, `exec` and `egress*` classes,
+  without `allow_paths`, when empty, null, non-list, duplicated, or when an
+  entry is not the reviewed recipient key `"to"` (aliases such as `recipient`,
+  `email`, `url`, `webhook` or `upload` are rejected). It also conflicts with
+  `path_keys`. It never comes from MCP tool metadata or descriptions; it is an
+  operator-authored policy declaration.
+- Only the exact top-level string value under a declared key is treated as
+  local recipient metadata, and only when the call is unambiguous and every
+  path argument resolves inside the tool's effective allow-path scope. Nested
+  objects, arrays, case variants, unknown keys, URL/path-shaped values under
+  unknown keys, and every other URL/destination argument (`url`, `endpoint`,
+  `webhook`, `upload`, `callback`, `recipient`, `host`, `bucket`, ...) remain
+  egress-checked. Path scope, sensitive-path blocks, protected-target rules,
+  taint, confidentiality latches, approvals and observe-mode shadow decisions
+  still apply.
+- The effective path scope follows `--allow-write-under` overrides and team
+  tightening. If an override leaves no effective allow path for the tool, the
+  declaration does not apply; if it provides a new scope, the exemption applies
+  only inside that effective scope.
+- Removing the declaration restores the default `EGRESS_TARGET` /
+  `TAINT_SINK` treatment of destination arguments.
+- Never put `local_stored_keys` on a tool that can send, publish, upload or
+  otherwise transmit data. Actual delivery tools must be `write_high_impact` or
+  `egress_external`, where taint, egress allowlists and approval govern them.
+  `local_stored_keys` is a policy assertion about the tool implementation, not
+  an OS sandbox; a misclassified or malicious server is outside Guard's
+  control.
+- In team mode, a local policy can narrow or remove `local_stored_keys` granted
+  by the team floor (by listing a subset or omitting the field in its tool
+  entry) but cannot add keys the floor does not grant; narrowed `allow_paths`
+  that become empty also remove the declaration.
+- Compatibility: this parser accepts `local_stored_keys` as an additive field,
+  while older v0.2 binaries reject any policy containing it as an unknown field
+  (fail-closed). The former uncommitted `local_only` spelling is not accepted.
+  Signed policy files cover the exact field bytes, and canonical policy output
+  preserves `write_scoped` when the field is present.
 
 ## Sensitive paths
 

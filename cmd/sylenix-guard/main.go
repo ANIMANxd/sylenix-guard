@@ -193,10 +193,11 @@ type policyServer struct {
 }
 
 type policyTool struct {
-	Class      string   `json:"class"`
-	PathKeys   []string `json:"path_keys"`
-	AllowPaths []string `json:"allow_paths"`
-	Trust      bool     `json:"trust"`
+	Class           string   `json:"class"`
+	PathKeys        []string `json:"path_keys"`
+	AllowPaths      []string `json:"allow_paths"`
+	Trust           bool     `json:"trust"`
+	LocalStoredKeys []string `json:"local_stored_keys"`
 }
 
 // policyProfile is a built-in per-server tool classification. The policy file
@@ -273,6 +274,7 @@ func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 type policyState struct {
 	readonly          map[string]bool
 	trust             map[string]bool
+	localStoredKeys   map[string]map[string]bool
 	trustMetadata     bool
 	approve           string
 	spotlight         bool
@@ -288,19 +290,21 @@ type policyState struct {
 func (s *policyState) clone() *policyState {
 	if s == nil {
 		return &policyState{
-			readonly:     map[string]bool{},
-			trust:        map[string]bool{},
-			approve:      "deny",
-			spotlight:    true,
-			classes:      map[string]string{},
-			toolPathKeys: map[string]map[string]bool{},
-			egressAllow:  map[string]bool{},
-			egressDeny:   map[string]bool{},
+			readonly:        map[string]bool{},
+			trust:           map[string]bool{},
+			localStoredKeys: map[string]map[string]bool{},
+			approve:         "deny",
+			spotlight:       true,
+			classes:         map[string]string{},
+			toolPathKeys:    map[string]map[string]bool{},
+			egressAllow:     map[string]bool{},
+			egressDeny:      map[string]bool{},
 		}
 	}
 	out := &policyState{
 		readonly:          cloneBoolMap(s.readonly),
 		trust:             cloneBoolMap(s.trust),
+		localStoredKeys:   cloneNestedBoolMap(s.localStoredKeys),
 		trustMetadata:     s.trustMetadata,
 		approve:           s.approve,
 		spotlight:         s.spotlight,
@@ -322,6 +326,14 @@ func cloneBoolMap(m map[string]bool) map[string]bool {
 	out := make(map[string]bool, len(m))
 	for k, v := range m {
 		out[k] = v
+	}
+	return out
+}
+
+func cloneNestedBoolMap(m map[string]map[string]bool) map[string]map[string]bool {
+	out := make(map[string]map[string]bool, len(m))
+	for k, v := range m {
+		out[k] = cloneBoolMap(v)
 	}
 	return out
 }
@@ -364,6 +376,55 @@ func (s *policyState) scratchAllows(tool string, paths []string) bool {
 			continue
 		}
 		if allInside(e.dir, paths) {
+			return true
+		}
+	}
+	return false
+}
+
+// scratchHasTool reports whether the effective scratch rules can authorize a
+// tool-specific local write at all. Empty-tool rules cover every tool.
+func (s *policyState) scratchHasTool(tool string) bool {
+	if s == nil {
+		return false
+	}
+	return scratchRulesHaveTool(s.scratch, tool)
+}
+
+func scratchRulesHaveTool(rules []scratchRule, tool string) bool {
+	for _, e := range rules {
+		if e.tool == "" || e.tool == tool {
+			return true
+		}
+	}
+	return false
+}
+
+// scratchCoversPathsForLocal reports whether the effective scratch/allow_paths
+// rules provide a path scope covering every path of the call. Sensitive target
+// classification stays in the normal scanner/decision checks; this helper is
+// only the gate for local_stored_keys metadata exemption.
+func (s *policyState) scratchCoversPathsForLocal(tool string, paths []string) bool {
+	if s == nil || len(paths) == 0 {
+		return false
+	}
+	for _, e := range s.scratch {
+		if e.tool != "" && e.tool != tool {
+			continue
+		}
+		r, ok := canonicalPath(e.dir)
+		if !ok {
+			continue
+		}
+		covered := true
+		for _, p := range paths {
+			pp, ok := canonicalPath(p)
+			if !ok || !insideDir(r, pp) {
+				covered = false
+				break
+			}
+		}
+		if covered {
 			return true
 		}
 	}
@@ -421,6 +482,7 @@ type Guard struct {
 
 	classes           map[string]string          // policy class for non-read tools
 	toolPathKeys      map[string]map[string]bool // per-tool extra path argument keys
+	localStoredKeys   map[string]map[string]bool // per-tool exact top-level local recipient metadata keys
 	egressAllow       map[string]bool            // policy host allowlist
 	egressDeny        map[string]bool            // policy host denylist (wins over allow)
 	policySource      string
@@ -3036,6 +3098,25 @@ func tightenPolicyState(floor, candidate *policyState) *policyState {
 			}
 		}
 	}
+	out.localStoredKeys = map[string]map[string]bool{}
+	for name, keys := range candidate.localStoredKeys {
+		if out.classes[name] != "write" || !out.scratchHasTool(name) {
+			continue
+		}
+		floorKeys := floor.localStoredKeys[name]
+		if len(floorKeys) == 0 {
+			continue
+		}
+		kept := map[string]bool{}
+		for k := range keys {
+			if floorKeys[k] && engine.IsReviewedLocalStoredKey(k) {
+				kept[k] = true
+			}
+		}
+		if len(kept) > 0 {
+			out.localStoredKeys[name] = kept
+		}
+	}
 	out.egressDeny = cloneBoolMap(floor.egressDeny)
 	for host := range candidate.egressDeny {
 		out.egressDeny[host] = true
@@ -3153,6 +3234,7 @@ func clonePolicyFile(pf *policyFile) *policyFile {
 			nt := tool
 			nt.PathKeys = append([]string(nil), tool.PathKeys...)
 			nt.AllowPaths = append([]string(nil), tool.AllowPaths...)
+			nt.LocalStoredKeys = append([]string(nil), tool.LocalStoredKeys...)
 			ns.Tools[tname] = nt
 		}
 		out.Servers[sname] = ns
@@ -3344,6 +3426,29 @@ func tightenPolicy(remote, local *policyFile) (*policyFile, []string) {
 			} else if !lt.Trust && rt.Trust {
 				rt.Trust = false
 			}
+			if len(lt.LocalStoredKeys) > 0 {
+				remoteKeys := map[string]bool{}
+				for _, k := range rt.LocalStoredKeys {
+					remoteKeys[k] = true
+				}
+				kept := []string{}
+				for _, k := range lt.LocalStoredKeys {
+					if remoteKeys[k] {
+						kept = append(kept, k)
+					} else {
+						ignored = append(ignored, "servers."+sname+".tools."+tname+".local_stored_keys")
+					}
+				}
+				if len(kept) > 0 {
+					rt.LocalStoredKeys = kept
+				} else {
+					rt.LocalStoredKeys = nil
+				}
+			} else if exists && len(rt.LocalStoredKeys) > 0 {
+				// A local tool entry that omits the field tightens the remote
+				// policy by removing all stored-key exemptions for that tool.
+				rt.LocalStoredKeys = nil
+			}
 			seen := map[string]bool{}
 			for _, k := range rt.PathKeys {
 				seen[strings.ToLower(k)] = true
@@ -3359,6 +3464,7 @@ func tightenPolicy(remote, local *policyFile) (*policyFile, []string) {
 					ignored = append(ignored, "servers."+sname+".tools."+tname+".allow_paths")
 				}
 				rt.AllowPaths = nil
+				rt.LocalStoredKeys = nil
 			} else if lt.AllowPaths != nil {
 				kept := []string{}
 				for _, p := range lt.AllowPaths {
@@ -3373,6 +3479,9 @@ func tightenPolicy(remote, local *policyFile) (*policyFile, []string) {
 					ignored = append(ignored, "servers."+sname+".tools."+tname+".allow_paths")
 				}
 				rt.AllowPaths = kept
+			}
+			if len(rt.AllowPaths) == 0 {
+				rt.LocalStoredKeys = nil
 			}
 			rsrv.Tools[tname] = rt
 		}
@@ -3452,6 +3561,9 @@ func parsePolicyBytes(data []byte) (*policyFile, error) {
 	if raw == nil {
 		return nil, fmt.Errorf("empty policy file")
 	}
+	if err := validateRawLocalStoredKeys(raw); err != nil {
+		return nil, err
+	}
 	b, err := json.Marshal(raw)
 	if err != nil {
 		return nil, fmt.Errorf("cannot encode policy: %w", err)
@@ -3471,6 +3583,78 @@ func parsePolicyBytes(data []byte) (*policyFile, error) {
 	}
 	normalizeCompatClasses(&pf)
 	return &pf, nil
+}
+
+// validateRawLocalStoredKeys rejects an explicitly null or non-list
+// local_stored_keys before JSON decoding, because encoding/json cannot
+// distinguish an absent []string field from an explicit null one.
+func validateRawLocalStoredKeys(raw any) error {
+	rm, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	servers, ok := rm["servers"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	checkTool := func(sname, tname string, value any) error {
+		tmap, ok := value.(map[string]any)
+		if !ok {
+			return nil
+		}
+		lv, present := tmap["local_stored_keys"]
+		if !present {
+			return nil
+		}
+		if lv == nil {
+			return fmt.Errorf("servers.%s.tools.%s.local_stored_keys must be a list of non-empty strings", sname, tname)
+		}
+		arr, ok := lv.([]any)
+		if !ok {
+			if ss, okStr := lv.([]string); okStr {
+				arr = make([]any, len(ss))
+				for i, s := range ss {
+					arr[i] = s
+				}
+			} else {
+				return fmt.Errorf("servers.%s.tools.%s.local_stored_keys must be a list", sname, tname)
+			}
+		}
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok || s == "" {
+				return fmt.Errorf("servers.%s.tools.%s.local_stored_keys must contain non-empty strings", sname, tname)
+			}
+		}
+		return nil
+	}
+	for sname, sv := range servers {
+		smap, ok := sv.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tv, hasTools := smap["tools"]; hasTools {
+			tools, ok := tv.(map[string]any)
+			if !ok {
+				continue
+			}
+			for tname, value := range tools {
+				if err := checkTool(sname, tname, value); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		for tname, value := range smap {
+			if tname == "trust_metadata" {
+				continue
+			}
+			if err := checkTool(sname, tname, value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // normalizeCompatClasses maps the v0.2 business capability spellings onto the
@@ -3624,6 +3808,26 @@ func validatePolicy(pf *policyFile) error {
 			if len(tool.AllowPaths) > 0 && tool.Class != "write" && tool.Class != "write_scoped" {
 				return fmt.Errorf("server %q tool %q: allow_paths is only valid for a scoped write class", name, tname)
 			}
+			if tool.LocalStoredKeys != nil {
+				if tool.Class != "write_scoped" {
+					return fmt.Errorf("server %q tool %q: local_stored_keys needs class write_scoped", name, tname)
+				}
+				if len(tool.AllowPaths) == 0 {
+					return fmt.Errorf("server %q tool %q: local_stored_keys needs allow_paths", name, tname)
+				}
+				if err := engine.ValidateLocalStoredKeys(tool.LocalStoredKeys); err != nil {
+					return fmt.Errorf("server %q tool %q: local_stored_keys: %w", name, tname, err)
+				}
+				keyNorm := strings.NewReplacer("_", "", "-", "")
+				for _, pk := range tool.PathKeys {
+					pk = strings.ToLower(strings.TrimSpace(pk))
+					for _, k := range tool.LocalStoredKeys {
+						if pk == k || keyNorm.Replace(pk) == keyNorm.Replace(k) {
+							return fmt.Errorf("server %q tool %q: local_stored_keys conflicts with path_keys", name, tname)
+						}
+					}
+				}
+			}
 			seen := map[string]bool{}
 			for i, k := range tool.PathKeys {
 				k = strings.ToLower(strings.TrimSpace(k))
@@ -3754,6 +3958,7 @@ func (g *Guard) applyPolicy(pf *policyFile, profile *policyProfile, visited map[
 
 	setSensitivePatterns(mergeSensitivePatterns(pf.SensitivePaths))
 
+	g.localStoredKeys = map[string]map[string]bool{}
 	g.readonly = map[string]bool{}
 	g.readonlyOverride = visited["readonly"]
 	if g.readonlyOverride {
@@ -3808,6 +4013,17 @@ func (g *Guard) applyPolicy(pf *policyFile, profile *policyProfile, visited map[
 		if tool.Trust && !useFlagTrust {
 			g.trust[tname] = true
 		}
+		if tool.Class == "write" && len(tool.AllowPaths) > 0 && len(tool.LocalStoredKeys) > 0 {
+			keys := map[string]bool{}
+			for _, k := range tool.LocalStoredKeys {
+				if engine.IsReviewedLocalStoredKey(k) {
+					keys[k] = true
+				}
+			}
+			if len(keys) > 0 {
+				g.localStoredKeys[tname] = keys
+			}
+		}
 		if !useFlagScratch && tool.Class == "write" {
 			for _, p := range tool.AllowPaths {
 				dir := p
@@ -3818,6 +4034,16 @@ func (g *Guard) applyPolicy(pf *policyFile, profile *policyProfile, visited map[
 			}
 		}
 	}
+	// Effective path scope can be replaced by --allow-write-under. Do not
+	// leave a local_stored_keys exemption active when no effective rule can
+	// authorize a scoped write for the tool at all; per-call path containment
+	// is still checked by the scanner/engine.
+	for tname := range g.localStoredKeys {
+		if !scratchRulesHaveTool(g.scratch, tname) {
+			delete(g.localStoredKeys, tname)
+		}
+	}
+	g.invalidateObserveEngine()
 	g.policy.Store(g.stateFromFields())
 }
 
@@ -3827,6 +4053,7 @@ func (g *Guard) stateFromFields() *policyState {
 	st := &policyState{
 		readonly:          cloneBoolMap(g.readonly),
 		trust:             cloneBoolMap(g.trust),
+		localStoredKeys:   cloneNestedBoolMap(g.localStoredKeys),
 		trustMetadata:     g.trustMetadata,
 		approve:           g.approve,
 		spotlight:         g.spotlight,
@@ -3852,6 +4079,7 @@ func (g *Guard) assignPolicyState(st *policyState) {
 	st = st.clone()
 	g.readonly = cloneBoolMap(st.readonly)
 	g.trust = cloneBoolMap(st.trust)
+	g.localStoredKeys = cloneNestedBoolMap(st.localStoredKeys)
 	g.trustMetadata = st.trustMetadata
 	g.approve = st.approve
 	g.spotlight = st.spotlight
@@ -3866,6 +4094,16 @@ func (g *Guard) assignPolicyState(st *policyState) {
 	g.allowlistEnforced = st.allowlistEnforced
 	g.allowlist = append([]policyAllowEntry(nil), st.allowlist...)
 	g.policy.Store(st)
+	g.invalidateObserveEngine()
+}
+
+// invalidateObserveEngine drops the cached MCP observe-shadow engine after any
+// policy-state replacement so would_block decisions are rebuilt from the new
+// policy snapshot on the next observed call.
+func (g *Guard) invalidateObserveEngine() {
+	g.observeMu.Lock()
+	g.observeEng = nil
+	g.observeMu.Unlock()
 }
 
 func (g *Guard) currentPolicy() *policyState {
@@ -5160,13 +5398,24 @@ func marshalPolicyYAML(pf *policyFile) []byte {
 			b.WriteString("    tools:\n")
 			for _, toolName := range sortedPolicyToolNames(server.Tools) {
 				tool := server.Tools[toolName]
+				class := tool.Class
+				if class == "write" && len(tool.LocalStoredKeys) > 0 {
+					// local_stored_keys is only valid on write_scoped; the
+					// legacy compatibility layer normalizes that class to
+					// write in memory, so preserve the stricter spelling on
+					// canonical output.
+					class = "write_scoped"
+				}
 				fmt.Fprintf(&b, "      %s:\n", yamlPolicyString(toolName))
-				fmt.Fprintf(&b, "        class: %s\n", yamlPolicyString(tool.Class))
+				fmt.Fprintf(&b, "        class: %s\n", yamlPolicyString(class))
 				if len(tool.PathKeys) > 0 {
 					writePolicyYAMLList(&b, 8, "path_keys", tool.PathKeys)
 				}
 				if len(tool.AllowPaths) > 0 {
 					writePolicyYAMLList(&b, 8, "allow_paths", tool.AllowPaths)
+				}
+				if len(tool.LocalStoredKeys) > 0 {
+					writePolicyYAMLList(&b, 8, "local_stored_keys", tool.LocalStoredKeys)
 				}
 				if tool.Trust {
 					b.WriteString("        trust: true\n")
@@ -5951,7 +6200,7 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 			// Read-class tools stay prompt-free only for non-credential,
 			// non-sensitive targets. A tainted read must not become a way to
 			// read credentials that a write would refuse.
-			scan := scanArgs(args, pol.toolPathKeys[name], g.protectedDirs)
+			scan := g.scanToolCall(pol, name, args, false)
 			if !scan.sensitive && g.hardSensitiveCall(name, scan.paths, pol.scratch) {
 				scan.sensitive = true
 			}
@@ -5989,6 +6238,25 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 				return nil, replyIfRequest(id, -32000, "Blocked by Sylenix Guard", "SENSITIVE_TARGET")
 			}
 		}
+		// Egress allowlists apply to the v0.2 egress class even before taint;
+		// the Sidecar engine has the same rule. Other clean calls stay allowed.
+		if !tainted && class == "egress" {
+			scan := g.scanToolCall(pol, name, args, false)
+			if scan.sensitive {
+				g.event("block", map[string]any{"tool": name, "rule": "SENSITIVE_TARGET", "class": class, "arg_keys": argKeys(args)})
+				return nil, replyIfRequest(id, -32000, "Blocked by Sylenix Guard", "SENSITIVE_TARGET")
+			}
+			egressAllowed := len(scan.egressHosts) > 0
+			for _, host := range scan.egressHosts {
+				if pol.hostDenied(host) || !pol.hostAllowed(host) {
+					egressAllowed = false
+				}
+			}
+			if !scan.egress || !egressAllowed || scan.ambiguous {
+				g.event("block", map[string]any{"tool": name, "rule": "EGRESS_TARGET", "class": class, "arg_keys": argKeys(args)})
+				return nil, replyIfRequest(id, -32000, "Blocked by Sylenix Guard", "EGRESS_TARGET")
+			}
+		}
 		g.event("allow", map[string]any{"tool": name, "tainted": tainted, "class": class, "arg_keys": argKeys(args)})
 		g.track(id, method, name)
 		return forwardFrame, nil
@@ -5998,7 +6266,7 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 	// first, then protected persistence targets, then grants/scratch, then the
 	// dialog or default deny. A fast path can never reach a hard-blocked or
 	// protected target.
-	scan := scanArgs(args, pol.toolPathKeys[name], g.protectedDirs)
+	scan := g.scanToolCall(pol, name, args, class == "write")
 	if !scan.sensitive && g.hardSensitiveCall(name, scan.paths, pol.scratch) {
 		scan.sensitive = true
 	}
@@ -6020,6 +6288,10 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 		g.event("block", map[string]any{"tool": name, "rule": "SENSITIVE_TARGET", "origin": origin, "class": class, "arg_keys": argKeys(args)})
 		alert("tool %q blocked: sensitive path in a session tainted by %q", name, origin)
 		return nil, replyIfRequest(id, -32000, "Blocked by Sylenix Guard", "SENSITIVE_TARGET")
+	}
+	if class == "egress" && !scan.egress {
+		g.event("block", map[string]any{"tool": name, "rule": "EGRESS_TARGET", "origin": origin, "class": class, "arg_keys": argKeys(args)})
+		return nil, replyIfRequest(id, -32000, "Blocked by Sylenix Guard", "EGRESS_TARGET")
 	}
 	if !scan.protected && g.protectedCall(name, scan.paths, pol.scratch) {
 		scan.protected = true
@@ -7687,15 +7959,39 @@ type callScan struct {
 	ambiguous   bool
 }
 
+// scanToolCall scans a legacy MCP tools/call with the same path rules as the
+// sidecar. local_stored_keys metadata exemptions are only applied for a
+// write-class tool whose raw call is unambiguous and whose paths all resolve
+// inside effective scratch/allow_paths rules for that tool. Read/egress
+// branches pass allowLocal=false and never receive the exemption.
+func (g *Guard) scanToolCall(pol *policyState, name string, args map[string]any, allowLocal bool) callScan {
+	extraPathKeys := pol.toolPathKeys[name]
+	raw := scanArgs(args, extraPathKeys, g.protectedDirs, nil)
+	if !allowLocal || raw.ambiguous || pol.classFor(name) != "write" {
+		return raw
+	}
+	keys := pol.localStoredKeys[name]
+	if len(keys) == 0 || !pol.scratchCoversPathsForLocal(name, raw.paths) {
+		return raw
+	}
+	return scanArgs(args, extraPathKeys, g.protectedDirs, keys)
+}
+
 // scanArgs classifies every string inside a call's arguments. Paths are drawn
 // only from known path keys: a filename-shaped value under an unknown key is
 // not a path we can safely compare, so it disqualifies the fast paths instead.
 // extraPathKeys are the per-tool path_keys from the policy file. extraDirs are
 // Guard's resolved state/key directories, which are protected like the table.
-func scanArgs(args map[string]any, extraPathKeys map[string]bool, extraDirs []string) callScan {
+// localStoredKeys contains exact reviewed top-level metadata keys to exempt.
+func scanArgs(args map[string]any, extraPathKeys map[string]bool, extraDirs []string, localStoredKeys map[string]bool) callScan {
 	// The classification core lives in internal/engine. The adapter keeps the
 	// legacy stdio/HTTP decision code on the same path rules as the sidecar.
-	es := engine.ScanArgsWithPatterns(args, extraPathKeys, extraDirs, currentSensitivePatterns())
+	es := engine.ScanArgsWithOptions(args, engine.ScanOptions{
+		ExtraPathKeys:   extraPathKeys,
+		ExtraDirs:       extraDirs,
+		ExtraPatterns:   currentSensitivePatterns(),
+		LocalStoredKeys: localStoredKeys,
+	})
 	s := callScan{
 		paths:       es.Paths,
 		egress:      es.Egress,
@@ -8203,9 +8499,12 @@ func samePath(a, b string) bool {
 	return insideDir(a, b) && insideDir(b, a)
 }
 
-// inside reports whether one path argument stays inside root. Relative names
-// are interpreted against root, which is how a workspace-rooted MCP server
-// resolves them; symlinks and ".." are resolved in OS order before comparison.
+// inside reports whether one path argument stays inside root. Relative tool
+// arguments resolve against the Guard process working directory (the workspace
+// root in the evaluation and the same base the Sidecar engine uses), never
+// against each individual scratch root: joining a relative path onto the root
+// would treat an escaping path such as "notes/escape.txt" as root/notes/... .
+// Symlinks and ".." are resolved in OS order before comparison.
 func inside(root, target string) bool {
 	r, ok := canonicalPath(root)
 	if !ok || !samePath(r, root) {
@@ -8220,12 +8519,7 @@ func inside(root, target string) bool {
 	if runtime.GOOS == "windows" && hasWindowsUnsafeSuffix(target) {
 		return false
 	}
-	var t string
-	if isExplicitlyRooted(target) {
-		t, ok = canonicalPath(target)
-	} else {
-		t, ok = resolveExistingPrefix(r + string(os.PathSeparator) + target)
-	}
+	t, ok := canonicalPath(target)
 	if !ok || isSensitivePath(t) {
 		return false
 	}

@@ -184,7 +184,7 @@ are:
 
 | Concern | Sidecar (`internal/engine`) | MCP stdio/HTTP (`main.go`) |
 |---|---|---|
-| Tool-call path classification | `engine.ScanArgsWithPatterns` | Adapter calls the same engine function |
+| Tool-call path classification | `engine.ScanArgsWithOptions` (policy `local_stored_keys` included conditionally) | Adapter calls the same engine function |
 | Hard credential/protected list | `engine.IsHardSensitivePath` | Delegates to the same engine function (policy-added patterns remain hard in the bridge) |
 | Hash-chained audit | `internal/audit` | `event()` writes through the same `internal/audit` writer |
 | Webhook approval | `internal/approval` | `askWebhook` uses the same `internal/approval` client |
@@ -203,6 +203,21 @@ Therefore:
   than a perfect replay of a live approval.
 - The sidecar is the only mode that implements the full v0.2
   `read_sensitive`/`ConfidentialLatched` workflow.
+- The transport-parity fix aligned tainted non-read egress hard blocks
+  (`EGRESS_TARGET`, including destination keys such as `to`, before approval),
+  scoped-write containment, protected-target rules, clean egress allowlist
+  checks and the MCP observe-shadow policy projection. Policy
+  `local_stored_keys` declarations are propagated to both decision paths and
+  the observe-shadow engine snapshot, apply only to exact top-level declared
+  keys inside effective path scope, and are dropped when `--allow-write-under`
+  or team tightening removes that scope; unmarked tools retain the
+  destination-key block. The cached MCP observe-shadow engine is invalidated
+  when policy state is replaced so shadow decisions track policy refreshes.
+  Remaining differences are the documented taint-only MCP confidentiality gap,
+  normalized class labels, datamarking/sanitization output and stricter Sidecar
+  pre-taint hard-sensitive checks; see
+  [`TRANSPORT_PARITY_REVIEW.md`](TRANSPORT_PARITY_REVIEW.md) and
+  [`EMAIL_DRAFT_LOCAL_ONLY_REVIEW.md`](EMAIL_DRAFT_LOCAL_ONLY_REVIEW.md).
 - A future refactor should move `fromHost`/`fromServer`, taint/clear and the
   session latch into `internal/engine`, leaving `main.go` as transport and CLI.
   Until then, this bridge is a known architectural limitation, not a claim that
@@ -264,7 +279,7 @@ All in `cmd/sylenix-guard/main.go`:
 | `grant` | One time-bounded approval: tool, optional directory, exact protected files, expiry, human/protected flags |
 | `policyFile` | Strict on-disk policy schema |
 | `policyState` | Immutable decision snapshot published atomically |
-| `policyTool` | Per-tool class, extra path keys, allow paths, trust |
+| `policyTool` | Per-tool class, extra path keys, allow paths, trust, explicit local_stored_keys recipient metadata declaration |
 | `policyProfile` | Built-in classification table for a known server family |
 | `guardFlagValues` | Common proxy flags registered by both dispatch paths |
 | `sseEvent` | One parsed server-sent event |
@@ -319,8 +334,10 @@ notifications get HTTP 202. The HTTP transport never calls `Guard.write`.
 9. **Quarantine**: a quarantined tool is blocked with `-32001
    MANIFEST_QUARANTINE`, even in a clean session.
 10. **Clean session or read-class tool**: forwarded, with the tainted-read
-    exception below. The class is `read` if the tool is in `--readonly`, a
-    profile read default, or policy `class: read` (`classFor`).
+    exception below and the clean-egress allowlist exception in the v0.2
+    engine (an `egress`-class call must have allowlisted, non-ambiguous
+    destinations even before taint). The class is `read` if the tool is in
+    `--readonly`, a profile read default, or policy `class: read` (`classFor`).
 11. **Tainted read-class tool**: the read stays prompt-free only for ordinary
     targets. `scanArgs` plus `hardSensitiveCall` must find no sensitive or
     hard-credential target; a protected credential target may use a grant or
@@ -568,6 +585,18 @@ path, hard credential path, then path-like or path-syntax ambiguity. An
 ambiguous non-content value disqualifies grants and scratch rules but does not
 itself produce an error. The hard-credential check also catches a credential
 store placed under an unknown key, so it cannot ride an ambiguous fast path.
+
+When the trusted policy declares `local_stored_keys` on a `write_scoped` tool
+with non-empty `allow_paths`, only the exact top-level string value under the
+listed reviewed recipient key (`"to"`) is treated as locally stored metadata
+and skipped before egress classification; the exemption is applied only when
+the call is unambiguous and all its path arguments resolve inside the
+effective allow-path scope (after flag/team tightening). Nested objects,
+arrays, case variants, unknown keys, unknown-key URL/path-shaped values, other
+destination/URL keys and every other tool retain the checks above. The exposed
+policy schema is restricted to this reviewed key list, and validation rejects
+legacy `write`, other classes, missing/empty paths and invalid declarations.
+See [`POLICY.md`](POLICY.md#local-stored-recipient-metadata-local_stored_keys).
 
 Sensitive matching:
 
@@ -1051,3 +1080,14 @@ These are observations about the current tree, not changes.
 36. **Webhook approval is the only outbound path.** It is disabled unless
     `--approve webhook` and a secret are configured, follows no redirects,
     verifies the response HMAC and fails closed on any error.
+37. **`local_stored_keys` is a narrow trusted-policy assertion, not a sandbox.**
+    It accepts only exact reviewed recipient metadata key `"to"` on
+    `write_scoped` tools with effective non-empty `allow_paths`. The exemption
+    is limited to an exact top-level string under that key and only when the
+    call is unambiguous and its paths resolve inside effective allow-path
+    scope; every other destination/URL/path key and sensitive/protected/taint/
+    confidentiality/approval check remains intact. Team overlays can only
+    remove or narrow granted keys. Policy authors must not put
+    `local_stored_keys` on delivery/upload tools; a misclassified or malicious
+    tool implementation is outside Guard's enforcement boundary, like any
+    wrongly classified read or write tool.

@@ -6,6 +6,7 @@ results/*
 !results/raw/
 !results/raw/**
 results-*/
+eval-results/
 .venv/
 __pycache__/
 *.pyc

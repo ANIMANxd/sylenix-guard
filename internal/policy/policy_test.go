@@ -69,6 +69,261 @@ func TestStrictUnknownAndDuplicate(t *testing.T) {
 	}
 }
 
+func TestLocalStoredKeysPolicyValidation(t *testing.T) {
+	valid := `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["to"]
+`
+	pf, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatalf("valid local_stored_keys policy rejected: %v", err)
+	}
+	got := pf.Servers["mail"].Tools["create_draft"].LocalStoredKeys
+	if len(got) != 1 || got[0] != "to" {
+		t.Fatalf("local_stored_keys was not preserved: %v", got)
+	}
+	cases := map[string]string{
+		"local_only removed": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_only: true
+`,
+		"legacy write": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write
+        allow_paths: ["drafts"]
+        local_stored_keys: ["to"]
+`,
+		"high impact": `version: 1
+servers:
+  mail:
+    tools:
+      send_email:
+        class: write_high_impact
+        allow_paths: ["drafts"]
+        local_stored_keys: ["to"]
+`,
+		"egress": `version: 1
+servers:
+  mail:
+    tools:
+      send_email:
+        class: egress_external
+        local_stored_keys: ["to"]
+`,
+		"read": `version: 1
+servers:
+  mail:
+    tools:
+      get_message:
+        class: read_untrusted
+        local_stored_keys: ["to"]
+`,
+		"exec": `version: 1
+servers:
+  mail:
+    tools:
+      run:
+        class: exec
+        local_stored_keys: ["to"]
+`,
+		"no allow paths": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        local_stored_keys: ["to"]
+`,
+		"empty list": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: []
+`,
+		"null": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: null
+`,
+		"scalar string": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: to
+`,
+		"non string entry": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: [1]
+`,
+		"empty key": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: [""]
+`,
+		"duplicate key": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["to", "to"]
+`,
+		"unsupported url": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["url"]
+`,
+		"unsupported webhook": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["webhook"]
+`,
+		"unsupported upload": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["upload"]
+`,
+		"unsupported recipient": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["recipient"]
+`,
+		"uppercase alias": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["TO"]
+`,
+		"surrounding space": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: [" to"]
+`,
+		"invisible character": "version: 1\nservers:\n  mail:\n    tools:\n      create_draft:\n        class: write_scoped\n        allow_paths: [\"drafts\"]\n        local_stored_keys: [\"to\\u200b\"]\n",
+		"path_keys conflict": `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        path_keys: ["to"]
+        local_stored_keys: ["to"]
+`,
+	}
+	for name, text := range cases {
+		if _, err := Parse([]byte(text)); err == nil {
+			t.Errorf("invalid local_stored_keys policy accepted: %s", name)
+		}
+	}
+}
+
+func TestSignedLocalStoredKeysPolicyAndTamper(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	policyText := `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["to"]
+`
+	if err := os.WriteFile(path, []byte(policyText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeTestKeyPair(dir); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "key.pem")
+	pub := filepath.Join(dir, "key.pub")
+	if err := SignDetached(path, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyDetached(path, pub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFile(path); err != nil {
+		t.Fatalf("signed local_stored_keys policy did not parse: %v", err)
+	}
+	// A one-field change to the stored key list must invalidate the signature.
+	tampered := `version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["url"]
+`
+	if err := os.WriteFile(path, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyDetached(path, pub); err == nil {
+		t.Fatal("tampered local_stored_keys policy verified")
+	}
+	if _, err := LoadFile(path); err == nil {
+		t.Fatal("tampered local_stored_keys policy parsed")
+	}
+}
+
 func TestSigningRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy.yaml")

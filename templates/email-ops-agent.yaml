@@ -22,6 +22,12 @@ servers:
         class: write_scoped
         allow_paths:
           - "<FILL_ALLOWED_DIR>"
+        # Local JSON draft only: the exact top-level "to" recipient field is
+        # stored metadata, never external delivery. Do not put local_stored_keys
+        # on send/forward/delivery tools; all other URL/destination arguments
+        # remain egress-checked.
+        local_stored_keys:
+          - "to"
       send_email:
         class: write_high_impact
       forward_email:

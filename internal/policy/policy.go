@@ -15,14 +15,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/ANIMANxd/sylenix-guard/internal/engine"
 )
 
 // Tool is one strict policy tool entry.
 type Tool struct {
-	Class      string   `json:"class"`
-	PathKeys   []string `json:"path_keys,omitempty"`
-	AllowPaths []string `json:"allow_paths,omitempty"`
-	Trust      bool     `json:"trust,omitempty"`
+	Class           string   `json:"class"`
+	PathKeys        []string `json:"path_keys,omitempty"`
+	AllowPaths      []string `json:"allow_paths,omitempty"`
+	Trust           bool     `json:"trust,omitempty"`
+	LocalStoredKeys []string `json:"local_stored_keys,omitempty"`
 }
 
 // Server is one server entry.
@@ -207,7 +210,7 @@ func decodePolicy(m map[string]any) (*Policy, error) {
 					}
 					for k := range tmap {
 						switch k {
-						case "class", "path_keys", "allow_paths", "trust":
+						case "class", "path_keys", "allow_paths", "trust", "local_stored_keys":
 						default:
 							return nil, fmt.Errorf("unknown servers.%s.tools.%s field %q", name, tname, k)
 						}
@@ -232,6 +235,12 @@ func decodePolicy(m map[string]any) (*Policy, error) {
 							return nil, fmt.Errorf("servers.%s.tools.%s.trust must be a boolean", name, tname)
 						}
 						tool.Trust = b
+					}
+					if x, ok := tmap["local_stored_keys"]; ok {
+						tool.LocalStoredKeys, err = asStringList(x)
+						if err != nil {
+							return nil, fmt.Errorf("servers.%s.tools.%s.local_stored_keys: %w", name, tname, err)
+						}
 					}
 					srv.Tools[tname] = tool
 				}
@@ -266,6 +275,26 @@ func Validate(pf *Policy) error {
 			if tool.Class == "exec" || tool.Class == "write_high_impact" {
 				if len(tool.AllowPaths) > 0 {
 					return fmt.Errorf("servers.%s.tools.%s: allow_paths needs a scoped write class", sname, tname)
+				}
+			}
+			if tool.LocalStoredKeys != nil {
+				if tool.Class != "write_scoped" {
+					return fmt.Errorf("servers.%s.tools.%s: local_stored_keys needs class write_scoped", sname, tname)
+				}
+				if len(tool.AllowPaths) == 0 {
+					return fmt.Errorf("servers.%s.tools.%s: local_stored_keys needs allow_paths", sname, tname)
+				}
+				if err := engine.ValidateLocalStoredKeys(tool.LocalStoredKeys); err != nil {
+					return fmt.Errorf("servers.%s.tools.%s: local_stored_keys: %w", sname, tname, err)
+				}
+				keyNorm := strings.NewReplacer("_", "", "-", "")
+				for _, pk := range tool.PathKeys {
+					pk = strings.ToLower(strings.TrimSpace(pk))
+					for _, k := range tool.LocalStoredKeys {
+						if pk == k || keyNorm.Replace(pk) == keyNorm.Replace(k) {
+							return fmt.Errorf("servers.%s.tools.%s: local_stored_keys conflicts with path_keys", sname, tname)
+						}
+					}
 				}
 			}
 		}

@@ -110,10 +110,11 @@ func runServeCommand(args []string) int {
 	}
 	for tname, tool := range srv.Tools {
 		cfg.Tools[tname] = engine.ToolConfig{
-			Class:      engine.NormalizeClass(tool.Class),
-			Trust:      tool.Trust,
-			AllowPaths: append([]string(nil), tool.AllowPaths...),
-			PathKeys:   append([]string(nil), tool.PathKeys...),
+			Class:           engine.NormalizeClass(tool.Class),
+			Trust:           tool.Trust,
+			AllowPaths:      append([]string(nil), tool.AllowPaths...),
+			PathKeys:        append([]string(nil), tool.PathKeys...),
+			LocalStoredKeys: append([]string(nil), tool.LocalStoredKeys...),
 		}
 	}
 
@@ -474,10 +475,29 @@ func (g *Guard) recordObserveTool(tool string, args map[string]any, quarantined 
 			Observe:        true,
 		}
 		for tool := range pol.readonly {
-			cfg.Tools[tool] = engine.ToolConfig{Class: engine.ClassRead}
+			cfg.Tools[tool] = engine.ToolConfig{
+				Class: engine.ClassRead,
+				Trust: pol.trust[tool],
+			}
 		}
 		for tool, class := range pol.classes {
-			cfg.Tools[tool] = engine.ToolConfig{Class: engine.NormalizeClass(class)}
+			tc := engine.ToolConfig{
+				Class: engine.NormalizeClass(class),
+				Trust: pol.trust[tool],
+			}
+			if keys := pol.toolPathKeys[tool]; len(keys) > 0 {
+				tc.PathKeys = sortedKeys(keys)
+			}
+			for _, rule := range pol.scratch {
+				if rule.tool == "" || rule.tool == tool {
+					tc.AllowPaths = append(tc.AllowPaths, rule.dir)
+				}
+			}
+			if stored := sortedKeys(pol.localStoredKeys[tool]); len(stored) > 0 && len(tc.AllowPaths) > 0 && tc.Class == engine.ClassWrite {
+				tc.Class = engine.WriteScoped
+				tc.LocalStoredKeys = stored
+			}
+			cfg.Tools[tool] = tc
 		}
 		rec := &observe.Recorder{Audit: g.chain}
 		cfg.ObserveRecorder = rec.Record
@@ -496,10 +516,13 @@ func (g *Guard) recordObserveTool(tool string, args map[string]any, quarantined 
 }
 
 func (g *Guard) recordObserveResult(tool string) {
-	if g.observeEng == nil {
+	g.observeMu.Lock()
+	eng := g.observeEng
+	g.observeMu.Unlock()
+	if eng == nil {
 		return
 	}
 	tainted, _ := g.taintState()
-	_, _ = g.observeEng.Ingest(engine.Result{AgentID: "guard", SessionID: g.sessionKey, Server: g.name, Tool: tool})
-	_ = g.observeEng.SetSessionState("guard", g.sessionKey, tainted, false)
+	_, _ = eng.Ingest(engine.Result{AgentID: "guard", SessionID: g.sessionKey, Server: g.name, Tool: tool})
+	_ = eng.SetSessionState("guard", g.sessionKey, tainted, false)
 }

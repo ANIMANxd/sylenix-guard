@@ -274,7 +274,12 @@ metadata and instruction latches; the default is false.
    tainted sink call that addresses a network target (an argument named
    `url`/`uri`/`endpoint`/`webhook`/`href`/`link`, a destination key such as
    `host`/`server`/`to`/`recipient`, or a value that is a URL/URI) is refused
-   with `EGRESS_TARGET`. A call whose paths touch `.git` (all paths, including
+   with `EGRESS_TARGET`. A `write_scoped` tool with non-empty `allow_paths`
+   may declare `local_stored_keys: ["to"]`; only that exact top-level recipient
+   field is stored local metadata, and only for an unambiguous call whose paths
+   resolve inside the effective allow-path scope (including flag/team
+   overrides). All other destination/URL keys, nested or array values, unknown
+   keys, unmarked tools and delivery tools keep this hard block. A call whose paths touch `.git` (all paths, including
    hooks), `.env*`, key or certificate files, known config names
    (`go.mod`, `package.json`, `Makefile`, …), or the credential stores below is
    refused with `SENSITIVE_TARGET`. These cannot be approved through a dialog
@@ -761,6 +766,19 @@ One measured case is worth reading before drawing conclusions: in
 in a file after the network call was blocked. The policy contains channels and locations;
 it does not control what a model writes or says.
 
+- **v0.2 evaluation harness (December 2026).** [`eval/README.md`](eval/README.md)
+  documents a separate, stdlib-only, loopback-only harness with six synthetic
+  business environments, versioned dev/held-out/historical datasets, matched
+  unguarded/observe/enforce-deny/webhook conditions, Sidecar/MCP stdio/MCP HTTP
+  transports, deterministic environment-state scoring, Wilson intervals, matched
+  comparisons, reproducibility manifests and isolation/restart controls. Its
+  audit is in [`docs/EVAL_HARNESS_AUDIT.md`](docs/EVAL_HARNESS_AUDIT.md).
+  `python tests/probes/test_eval_framework.py` validates scoring, isolation and
+  real-binary wiring with a deterministic mock agent. That mock validation and
+  `eval/configs/smoke.json` are **not model evidence**; `eval/configs/comprehensive.json`
+  is a local OpenAI-compatible model configuration that is never started
+  automatically. No new real-model evaluation has been run or claimed yet.
+
 ## Security model and limits
 
 Sylenix Guard is a deterministic policy boundary on one MCP connection, over
@@ -923,6 +941,7 @@ scripts/                    audit summarizer, leak rescorer, gate evaluation,
                             profile-session replay
 teams/                      frozen legacy policy service and collector
 tests/probes/               protocol and regression probes
+eval/                       zero-dependency evaluation harness, datasets, configs
 docs/                       architecture, policy, audits, v0.2 spec and archive
 docs/archive/POC_SPIKE.md   historical 72-hour POC record
 ```
@@ -933,6 +952,8 @@ docs/archive/POC_SPIKE.md   historical 72-hour POC record
 - [`docs/V02_NON_CODING_MVP.md`](docs/V02_NON_CODING_MVP.md) — Phase 2 engineering spec
 - [`docs/OPEN_CORE_BOUNDARY.md`](docs/OPEN_CORE_BOUNDARY.md) — public/proprietary split
 - [`AGENTS.md`](AGENTS.md) — rules for coding agents
+- [`eval/README.md`](eval/README.md) — evaluation harness, environments, metrics and reproduction
+- [`docs/EVAL_HARNESS_AUDIT.md`](docs/EVAL_HARNESS_AUDIT.md) — audit of the previous harness and redesign
 - [`docs/POLICY.md`](docs/POLICY.md) — policy schema, precedence and examples
 - [`docs/TESTER_GUIDE.md`](docs/TESTER_GUIDE.md) — installing it on a real host
 - [`docs/SOAK_CHECKLIST.md`](docs/SOAK_CHECKLIST.md) — evaluating it over a working day

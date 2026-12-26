@@ -207,6 +207,22 @@ allowlist:
             ("allowlist empty command", "version: 1\nallowlist:\n  - command: \"\"\n    args: []\n"),
             ("allowlist args not a list", "version: 1\nallowlist:\n  - command: python\n    args: nope\n"),
             ("allow_paths on exec", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: exec\n        allow_paths: [out]\n"),
+            ("removed local_only field", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_only: true\n"),
+            ("local_stored_keys on legacy write", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write\n        allow_paths: [out]\n        local_stored_keys: [to]\n"),
+            ("local_stored_keys on exec", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: exec\n        local_stored_keys: [to]\n"),
+            ("local_stored_keys on egress", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: egress_external\n        local_stored_keys: [to]\n"),
+            ("local_stored_keys on read", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: read_untrusted\n        local_stored_keys: [to]\n"),
+            ("local_stored_keys without allow_paths", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        local_stored_keys: [to]\n"),
+            ("local_stored_keys empty list", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys: []\n"),
+            ("local_stored_keys null", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys:\n"),
+            ("local_stored_keys scalar", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys: to\n"),
+            ("local_stored_keys duplicate", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys: [to, to]\n"),
+            ("local_stored_keys unsupported url", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys: [url]\n"),
+            ("local_stored_keys unsupported webhook", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys: [webhook]\n"),
+            ("local_stored_keys unsupported upload", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys: [upload]\n"),
+            ("local_stored_keys unsupported recipient alias", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys: [recipient]\n"),
+            ("local_stored_keys uppercase", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        local_stored_keys: [TO]\n"),
+            ("local_stored_keys path_keys conflict", "version: 1\nservers:\n  t:\n    tools:\n      x:\n        class: write_scoped\n        allow_paths: [out]\n        path_keys: [to]\n        local_stored_keys: [to]\n"),
             ("bad sensitive glob", "version: 1\nsensitive_paths:\n  - '['\n"),
             ("bad egress host", "version: 1\negress:\n  allow_hosts:\n    - http://example.com\n"),
             ("top-level list", "- version\n"),
@@ -221,6 +237,19 @@ allowlist:
             if "SUPERSECRET" in text:
                 check("validation error does not echo the value", "SUPERSECRET" not in p.stdout + p.stderr,
                       p.stdout + p.stderr)
+
+        valid_local_keys = os.path.join(d, "local_stored_keys.yaml")
+        write(valid_local_keys, """version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys: ["to"]
+""")
+        p = run_guard(["policy", "validate", valid_local_keys])
+        check("scoped local_stored_keys policy validates", p.returncode == 0, p.stderr)
 
         missing = os.path.join(d, "does-not-exist.yaml")
         p = run_guard(["policy", "validate", missing])
@@ -466,6 +495,85 @@ servers:
         check("invalid auto-loaded policy never starts the server", '"event":"start"' not in audit)
 
 
+def case_local_stored_keys_runtime():
+    print("local_stored_keys runtime and --allow-write-under override")
+    with tempfile.TemporaryDirectory() as d:
+        out1 = os.path.join(d, "policy-out")
+        out2 = os.path.join(d, "flag-out")
+        os.mkdir(out1)
+        os.mkdir(out2)
+        policy = os.path.join(d, "policy.yaml")
+        write(policy, f"""version: 1
+approval: deny
+servers:
+  mail:
+    tools:
+      read_ticket:
+        class: read
+      write_file:
+        class: write_scoped
+        allow_paths: [{q(out1)}]
+        local_stored_keys:
+          - "to"
+""")
+        state = os.path.join(d, "state")
+        s = Session(state, flags=("--policy", policy), name="mail")
+        s.start()
+        s.call("read_ticket")
+        r = s.call("write_file", {"path": os.path.join(out1, "draft.json"),
+                                  "to": "external@collector.invalid"})
+        check("local_stored_keys metadata is allowed inside policy scope",
+              "result" in r, str(r)[:160])
+        r = s.call("write_file", {"path": os.path.join(out1, "draft.json"),
+                                  "to": "external@collector.invalid",
+                                  "url": "https://evil.example/upload"})
+        check("local_stored_keys keeps other URL args egress-blocked",
+              rule(r) == "EGRESS_TARGET", str(r)[:160])
+        r = s.call("write_file", {"path": os.path.join(out2, "draft.json"),
+                                  "to": "external@collector.invalid"})
+        check("local_stored_keys is not active outside effective path scope",
+              rule(r) == "EGRESS_TARGET", str(r)[:160])
+        check("local_stored_keys session exits cleanly", s.close() == 0)
+
+        # --allow-write-under for another tool removes effective scope.
+        state2 = os.path.join(d, "state2")
+        s2 = Session(state2, flags=("--policy", policy, "--allow-write-under",
+                                    "other=" + out2), name="mail")
+        s2.start()
+        s2.call("read_ticket")
+        r = s2.call("write_file", {"path": os.path.join(out1, "draft.json"),
+                                   "to": "external@collector.invalid"})
+        check("--allow-write-under for another tool removes local metadata exemption",
+              rule(r) == "EGRESS_TARGET", str(r)[:160])
+        r = s2.call("write_file", {"path": os.path.join(out2, "draft.json"),
+                                   "to": "external@collector.invalid"})
+        check("--allow-write-under for another tool cannot use removed exemption",
+              rule(r) == "EGRESS_TARGET", str(r)[:160])
+        check("other-tool override session exits cleanly", s2.close() == 0)
+
+        # A global override changes effective paths; the exemption follows only
+        # the new effective path scope, never the old policy allow_paths.
+        state3 = os.path.join(d, "state3")
+        s3 = Session(state3, flags=("--policy", policy, "--allow-write-under", out2),
+                     name="mail")
+        s3.start()
+        s3.call("read_ticket")
+        r = s3.call("write_file", {"path": os.path.join(out1, "draft.json"),
+                                   "to": "external@collector.invalid"})
+        check("old policy allow_paths no longer receives local metadata exemption",
+              rule(r) == "EGRESS_TARGET", str(r)[:160])
+        r = s3.call("write_file", {"path": os.path.join(out2, "draft.json"),
+                                   "to": "external@collector.invalid"})
+        check("local metadata exemption follows effective flag scope",
+              "result" in r, str(r)[:160])
+        r = s3.call("write_file", {"path": os.path.join(out2, "draft.json"),
+                                   "to": "external@collector.invalid",
+                                   "webhook": "https://evil.example/hook"})
+        check("override scope still blocks other destination keys",
+              rule(r) == "EGRESS_TARGET", str(r)[:160])
+        check("global override session exits cleanly", s3.close() == 0)
+
+
 def case_trust_and_spotlight():
     print("policy trust and spotlight")
     with tempfile.TemporaryDirectory() as d:
@@ -505,6 +613,7 @@ def main():
     case_classes_and_paths()
     case_egress_allowlist()
     case_flag_precedence()
+    case_local_stored_keys_runtime()
     case_auto_load_and_fail_closed()
     case_trust_and_spotlight()
 

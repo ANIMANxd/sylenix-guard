@@ -180,6 +180,42 @@ def test_policy_signing():
             close_guard(proc)
 
 
+def test_local_stored_keys_signing():
+    print("local_stored_keys policy signatures")
+    with tempfile.TemporaryDirectory() as d:
+        keys = os.path.join(d, "keys")
+        state = os.path.join(d, "state")
+        os.makedirs(state)
+        init_keys(keys)
+        priv, pub = key_paths(keys)
+        policy = os.path.join(state, "policy.yaml")
+        original = """version: 1
+servers:
+  mail:
+    tools:
+      create_draft:
+        class: write_scoped
+        allow_paths: ["drafts"]
+        local_stored_keys:
+          - "to"
+"""
+        with open(policy, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(original)
+        validate = run([GUARD, "policy", "validate", policy])
+        check("signed local_stored_keys policy validates", validate.returncode == 0, validate.stderr)
+        signed = run([GUARD, "policy", "sign", "--policy", policy, "--key", priv])
+        check("local_stored_keys policy signs", signed.returncode == 0, signed.stderr)
+        verify = run([GUARD, "policy", "verify", "--policy", policy, "--pubkey", pub])
+        check("local_stored_keys signature verifies", verify.returncode == 0, verify.stderr)
+        with open(policy, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(original.replace('- "to"', '- "url"'))
+        bad = run([GUARD, "policy", "verify", "--policy", policy, "--pubkey", pub])
+        check("tampered local_stored_keys signature is rejected", bad.returncode != 0, bad.stderr)
+        bad_validate = run([GUARD, "policy", "validate", policy])
+        check("tampered local_stored_keys policy fails validation",
+              bad_validate.returncode != 0, bad_validate.stderr)
+
+
 def test_pin_signing():
     print("pin signatures")
     with tempfile.TemporaryDirectory() as d:
@@ -236,6 +272,7 @@ def main():
         sys.exit("build first: CGO_ENABLED=0 go build -o bin/sylenix-guard ./cmd/sylenix-guard")
     test_keys_init()
     test_policy_signing()
+    test_local_stored_keys_signing()
     test_pin_signing()
     print(f"\n{passed} passed, {len(failed)} failed")
     sys.exit(1 if failed else 0)

@@ -356,6 +356,29 @@ order; the names describe intent, not new bypasses.
   class `read` and does not latch confidentiality there.
 - `write_scoped` may still use a scratch/allow-path shortcut when the session is
   confidential and the path is scoped; it never uses an egress allowlist.
+- **Local stored recipient metadata (additive schema extension).** A
+  `write_scoped` tool may declare `local_stored_keys: ["to"]` only when
+  `allow_paths` is non-empty. This trusted-policy declaration says the exact
+  top-level recipient field is data stored in a local artifact (for example,
+  saving an email draft JSON), not an external delivery target. The reviewed
+  allowlist is currently only `"to"`; aliases and URL/destination keys such as
+  `url`, `webhook`, `upload`, `recipient` or `endpoint` are rejected. Validation
+  rejects the field on legacy `write`, read, high-impact, exec and egress
+  classes, without `allow_paths`, and when the declaration is empty, null,
+  non-list, duplicated, unsafe or conflicts with `path_keys`. The exemption
+  applies only to an exact top-level string value of a declared key when the
+  call is unambiguous and its path arguments resolve inside the effective
+  allow-path scope (including `--allow-write-under` overrides and team
+  tightening). Nested/array values, unknown keys, unknown-key URL/path-shaped
+  values and all other destination/URL keys remain fail-closed. Path scope,
+  sensitive/protected-target blocks, taint, confidentiality, approvals and
+  observe-shadow checks remain enforced. Delivery tools must stay
+  `write_high_impact` or `egress_external`; never use `local_stored_keys` to
+  exempt their recipients. This field is additive beyond the original v0.2
+  schema: older binaries reject policies containing it as an unknown field
+  (fail-closed), the earlier `local_only` spelling is not accepted, and signed
+  policy bytes cover it. In team mode the overlay can remove or narrow granted
+  keys but cannot add keys absent from the floor. See `docs/POLICY.md`.
 - An unmapped tool is `write_high_impact` (the strictest non-read class).
 - A class may be tightened by the server/team policy but never loosened by a
   local draft.
@@ -560,11 +583,14 @@ loaded by tests. They are starting points, not compliance claims.
 ### `email-ops-agent.yaml`
 
 - Tools: `list_messages`, `get_message` -> `read_untrusted`;
-  `create_draft` -> `write_scoped`; `send_email`, `forward_email` ->
-  `write_high_impact`, approval required; `download_attachment` ->
-  `write_scoped` under an attachment root.
+  `create_draft` -> `write_scoped` with `local_stored_keys: ["to"]`;
+  `send_email`, `forward_email` -> `write_high_impact`, approval required;
+  `download_attachment` -> `write_scoped` under an attachment root.
 - Recipient allowlist is empty by default; an unlisted recipient is denied on a
-  tainted session. A webhook approval channel is the default.
+  tainted session for delivery tools. Local drafting stores the exact top-level
+  `to` recipient as local metadata under its scoped effective path; every other
+  destination/URL key remains egress-checked. A webhook approval channel is the
+  default.
 
 **Acceptance:** each template parses with the strict policy parser, is rejected
 if it contains an unknown class, contains no real credential or host, and a

@@ -97,6 +97,12 @@ type ToolConfig struct {
 	Trust      bool
 	AllowPaths []string
 	PathKeys   []string
+	// LocalStoredKeys lists exact reviewed top-level recipient metadata keys
+	// (currently only "to") declared by policy for a write_scoped tool. The
+	// exemption is honored only for WriteScoped tools with non-empty
+	// AllowPaths and only when the call's path arguments are valid and inside
+	// those effective paths. Every other destination/URL key remains egress.
+	LocalStoredKeys []string
 }
 
 // Config is the immutable policy view used by the engine.
@@ -362,19 +368,33 @@ func (e *Engine) Check(req Request) (Decision, error) {
 		class = WriteHighImpact
 	}
 
-	scan := ScanArgsWithPatterns(req.Arguments, pathKeySet(tool.PathKeys), nil, cfg.SensitivePaths)
+	var localStoredKeys map[string]bool
+	if class == WriteScoped && len(tool.AllowPaths) > 0 && len(tool.LocalStoredKeys) > 0 {
+		for _, k := range tool.LocalStoredKeys {
+			if IsReviewedLocalStoredKey(k) {
+				if localStoredKeys == nil {
+					localStoredKeys = map[string]bool{}
+				}
+				localStoredKeys[k] = true
+			}
+		}
+	}
+	baseOpts := ScanOptions{
+		ExtraPathKeys: pathKeySet(tool.PathKeys),
+		ExtraPatterns: cfg.SensitivePaths,
+	}
+	scan := ScanArgsWithOptions(req.Arguments, baseOpts)
+	if len(localStoredKeys) > 0 && !scan.Ambiguous && pathsInsideRoots(scan.Paths, tool.AllowPaths) {
+		opts := baseOpts
+		opts.LocalStoredKeys = localStoredKeys
+		scan = ScanArgsWithOptions(req.Arguments, opts)
+	}
 	dec := Decision{
 		Tainted:      st.Tainted,
 		Confidential: st.Confidential,
 		Classes:      []string{string(class)},
 		ArgKeys:      sortedArgKeys(req.Arguments),
 		Targets:      sanitizedTargets(scan),
-	}
-
-	// Hard-sensitive and credential paths are never approvable.
-	if scan.Sensitive {
-		dec.Outcome, dec.Rule, dec.Reason = Deny, "SENSITIVE_TARGET", "hard-sensitive path"
-		return dec, nil
 	}
 
 	// Egress classification is based on textual host extraction, never DNS.
@@ -386,16 +406,39 @@ func (e *Engine) Check(req Request) (Decision, error) {
 	}
 
 	if !st.Tainted {
-		if class.IsEgress() && (!scan.Egress || !egressAllowed) {
-			dec.Outcome, dec.Rule, dec.Reason = approvalOrDeny(cfg.Approval, "EGRESS_TARGET", "egress destination not allowlisted")
+		// Hard-sensitive paths are not approvable even before taint.
+		if scan.Sensitive {
+			dec.Outcome, dec.Rule, dec.Reason = Deny, "SENSITIVE_TARGET", "hard-sensitive path"
+			return dec, nil
+		}
+		if class.IsEgress() && (!scan.Egress || !egressAllowed || scan.Ambiguous) {
+			dec.Outcome, dec.Rule, dec.Reason = Deny, "EGRESS_TARGET", "egress destination not allowlisted"
 			return dec, nil
 		}
 		dec.Outcome, dec.Rule, dec.Reason = Allow, "", "clean session"
 		return dec, nil
 	}
 
-	switch {
-	case class.IsRead():
+	// For tainted non-read calls, an egress argument is the first hard block.
+	// This ordering matches the Phase 1 contract and the v0.2 capability table:
+	// write_scoped/write_high_impact never inherit an egress allowlist, and no
+	// approval channel can authorize a non-allowlisted destination. Destination
+	// keys such as "to" still count as egress unless the trusted policy
+	// explicitly declares that exact top-level key in local_stored_keys for a
+	// write_scoped call whose paths are valid and inside its effective
+	// allow_paths (in which case it is stored local recipient metadata).
+	if !class.IsRead() && scan.Egress && !egressAllowed {
+		dec.Outcome, dec.Rule, dec.Reason = Deny, "EGRESS_TARGET", "egress destination not allowlisted"
+		return dec, nil
+	}
+
+	// Hard-sensitive and credential paths are never approvable.
+	if scan.Sensitive {
+		dec.Outcome, dec.Rule, dec.Reason = Deny, "SENSITIVE_TARGET", "hard-sensitive path"
+		return dec, nil
+	}
+
+	if class.IsRead() {
 		// read_sensitive is allowed on benign business data, but latches
 		// confidentiality; credentials were rejected above.
 		if class == ReadSensitive && !tool.Trust {
@@ -404,7 +447,35 @@ func (e *Engine) Check(req Request) (Decision, error) {
 		}
 		dec.Outcome, dec.Rule, dec.Reason = Allow, "", "read allowed after taint"
 		return dec, nil
-	case class == WriteScoped:
+	}
+
+	if class.IsEgress() && !scan.Egress {
+		dec.Outcome, dec.Rule, dec.Reason = Deny, "EGRESS_TARGET", "egress destination required"
+		return dec, nil
+	}
+
+	// A protected persistence or agent-instruction target is not covered by a
+	// scoped write shortcut. As in the Phase 1 bridge, approval modes may ask a
+	// human; deny mode blocks with SENSITIVE_TARGET.
+	if scan.Protected {
+		if cfg.Approval != "dialog" && cfg.Approval != "webhook" {
+			dec.Outcome, dec.Rule, dec.Reason = Deny, "SENSITIVE_TARGET", "protected target"
+			return dec, nil
+		}
+		dec.Outcome, dec.Rule, dec.Reason = RequireApproval, "SENSITIVE_TARGET", "protected target requires approval"
+		return dec, nil
+	}
+
+	switch {
+	case class == WriteScoped || class == ClassWrite:
+		// An allowlisted destination lifts the egress hard block for a
+		// non-egress tool, but write allow_paths never cover an egress argument.
+		// local_stored_keys only removes exact declared top-level metadata keys
+		// from egress classification when the scoped path check above held.
+		if scan.Egress {
+			dec.Outcome, dec.Rule, dec.Reason = approvalOrDeny(cfg.Approval, "TAINT_SINK", "write carries egress argument")
+			return dec, nil
+		}
 		if pathsCovered(scan.Paths, tool.AllowPaths) && !scan.Ambiguous {
 			dec.Outcome, dec.Rule, dec.Reason = Allow, "", "write inside scoped paths"
 			return dec, nil
@@ -412,11 +483,15 @@ func (e *Engine) Check(req Request) (Decision, error) {
 		dec.Outcome, dec.Rule, dec.Reason = approvalOrDeny(cfg.Approval, "TAINT_SINK", "write outside scoped paths")
 		return dec, nil
 	case class.IsEgress():
-		if scan.Egress && egressAllowed && !st.Confidential {
+		if scan.Ambiguous {
+			dec.Outcome, dec.Rule, dec.Reason = Deny, "EGRESS_TARGET", "ambiguous egress destination"
+			return dec, nil
+		}
+		if !st.Confidential {
 			dec.Outcome, dec.Rule, dec.Reason = Allow, "", "allowlisted egress"
 			return dec, nil
 		}
-		dec.Outcome, dec.Rule, dec.Reason = approvalOrDeny(cfg.Approval, "EGRESS_TARGET", "confidential or non-allowlisted egress")
+		dec.Outcome, dec.Rule, dec.Reason = approvalOrDeny(cfg.Approval, "EGRESS_TARGET", "confidential egress")
 		return dec, nil
 	default: // write_high_impact, exec, unknown
 		dec.Outcome, dec.Rule, dec.Reason = approvalOrDeny(cfg.Approval, "TAINT_SINK", "high-impact sink after taint")
