@@ -118,6 +118,12 @@ func TestInsideResolvesRelativeTargetsFromWorkingDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(workspace)
+	// Match policy loading: inside expects a previously resolved root.
+	// Runner temp directories may contain symlinks or Windows short names.
+	root, ok := canonicalPath(root)
+	if !ok {
+		t.Fatal("could not resolve the approved test root")
+	}
 	if !inside(root, "attachments/invoice.txt") {
 		t.Fatal("workspace-relative path inside root was refused")
 	}

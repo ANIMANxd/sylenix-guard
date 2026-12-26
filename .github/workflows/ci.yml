@@ -68,6 +68,7 @@ jobs:
             {
               grep -n -E "FAIL|Traceback|make: \\*\\*\\*|Error|error:" /tmp/make-check.log || true
               tail -25 /tmp/make-check.log
+              grep -n -A 2 -E "FAIL|Traceback" /tmp/make-check.log || true
             } | while IFS= read -r line; do
               echo "::error::$line"
             done
