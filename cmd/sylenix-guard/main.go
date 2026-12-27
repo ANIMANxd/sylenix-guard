@@ -606,6 +606,8 @@ func main() {
 			os.Exit(runProxyCommand(os.Args[2:]))
 		case "serve":
 			os.Exit(runServeCommand(os.Args[2:]))
+		case "console":
+			os.Exit(runConsole(os.Args[2:]))
 		case "audit":
 			os.Exit(runAuditCommand(os.Args[2:]))
 		case "clear-taint":
@@ -653,7 +655,7 @@ func main() {
 	sessionKey, sessionParentPID, sessionParentStart, sessionWeak, sessionExplicit := resolveStdioSession(*session)
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: sylenix-guard [flags] -- <server command> [args...]\n       sylenix-guard proxy --listen ADDR --upstream URL [flags]")
+		fmt.Fprintln(os.Stderr, "usage: sylenix-guard [flags] -- <server command> [args...]\n       sylenix-guard proxy --listen ADDR --upstream URL [flags]\n       sylenix-guard console [--audit FILE] [--pubkey FILE] [--no-open]")
 		os.Exit(2)
 	}
 	g, err := prepareGuard(guardOptions{

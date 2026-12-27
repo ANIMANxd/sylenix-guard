@@ -18,6 +18,7 @@ Everything required to run the deterministic guard locally belongs here:
 - thin, zero-dependency Python and TypeScript SDK clients for that API;
 - Observe mode and basic `policy generate` from a local audit log;
 - the local hash-chained JSONL audit log and `audit verify`;
+- the offline single-instance console for audit inspection and policy drafts;
 - Ed25519 local policy and pin signing;
 - single-node headless webhook approval with HMAC-signed payloads and
   fail-closed timeouts;

@@ -7,6 +7,12 @@ document remains the review record and scope rule; as-built details are in
 **Audience:** the reviewer who must approve Phase 2, then the coding agent that
 implements it.
 
+**Post-v0.3 scope addition.** The operator may use a single-instance
+[local browser console](LOCAL_CONSOLE.md) to inspect verified audit events and
+prepare offline policy drafts. No fleet controls, remote access, direct
+configuration writes or browser approvals are included. The original v0.2
+non-goals below remain the historical scope.
+
 **Product target:** headless, server-side autonomous business agents — support,
 KYC/document review, CRM/email and finance/SQL workers — that may not speak MCP.
 The deployment is 100% local: no model calls, no hosted control plane and no

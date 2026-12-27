@@ -1,0 +1,60 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sylenix Guard · Local console</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head><body>
+<aside id="rail">
+<div class="brand">
+  <svg width="26" height="28" viewBox="0 0 26 28" fill="currentColor" aria-hidden="true">
+    <path d="M1 3.5 13 0l12 3.5V6H10a4.5 4.5 0 0 0 0 9h6a1.5 1.5 0 0 1 0 3H2.9A20 20 0 0 1 1 9Z"/>
+    <path d="M25 9c0 9-4.8 15-12 19a26 26 0 0 1-8.2-7H16a4.5 4.5 0 0 0 0-9h-6a1.5 1.5 0 0 1 0-3Z"/>
+  </svg>
+  <span>Sylenix Guard</span>
+</div>
+<button id="find" data-icon="search">Search <kbd>Ctrl K</kbd></button>
+<nav><small>Workspace</small>
+<button data-page="Overview" data-icon="grid">Overview</button>
+<button data-page="Decisions" data-icon="pulse">Decisions</button>
+<button data-page="Tool access" data-icon="tools">Tool access</button>
+<button data-page="Audit trail" data-icon="list">Audit trail</button>
+<button data-page="Policy editor" data-icon="tools">Policy editor</button>
+<button data-page="Setup" data-icon="monitor">Setup</button>
+<small>Quick filters</small>
+<button data-page="Blocked calls" data-icon="block">Blocked calls <span class="count"></span></button>
+<button data-page="After untrusted input" data-icon="layers">After untrusted input</button>
+</nav>
+<footer><button id="about" data-icon="help">Audit source</button>
+<div class="machine"><i data-icon="monitor"></i><div>Local workspace<small><span id="version"></span></small></div></div></footer>
+</aside>
+<main>
+<div id="bar"><button id="menu" data-icon="sidebar" aria-label="Toggle sidebar"></button><span class="slash">/</span><span id="crumb">Overview</span><div class="grow"></div><button id="source" data-icon="box"><span id="status" role="status">Connecting…</span></button>
+<button id="open">Open audit</button><input id="audit" hidden type="file" accept=".jsonl,.ndjson"><button id="theme" data-icon="moon" aria-label="Toggle theme"></button></div>
+<div class="sheet">
+<p id="notice" role="alert" hidden></p>
+<div id="view" hidden></div><div id="activity" hidden>
+<header><div><h1 id="heading"></h1><p id="subtitle"></p></div><button id="primary"></button></header>
+<section id="map">
+<div class="legend"><span data-icon="flow">Decision path</span><button id="expand" aria-label="Expand decision path" data-icon="expand"></button></div>
+<div id="graph"><svg class="wires" viewBox="0 0 1000 240" preserveAspectRatio="none" aria-hidden="true"><path class="wire" d="M240 120H360 M590 120H710 M590 120H603C658 120 637 38.4 692 38.4H710"/><path class="wire stop" d="M590 120H603C658 120 637 201.6 692 201.6H710"/></svg>
+</div>
+</section>
+<section id="feed">
+<div class="controls"><h2 id="feedName"></h2><small id="amount"></small><div class="grow"></div>
+<button data-icon="search" id="look" aria-label="Search events"></button><button data-icon="filter" id="filter">Filter</button>
+<div id="options" hidden></div></div>
+<div id="applied"></div>
+<div id="rows"></div>
+</section>
+</div></div></main>
+<dialog id="info"><div class="pad">
+<div class="rowhead">Audit source<button data-icon="x" aria-label="Close"></button></div>
+<p id="context"></p><p>Only the latest 500 verified events are shown. They can span multiple sessions. A hash chain alone cannot authenticate its writer or detect removal of a complete suffix.</p>
+<div class="actions"><button id="resume" hidden>Follow file</button><button id="verify" hidden>Verify again</button><button id="choose">Open audit</button></div>
+</div></dialog>
+<dialog id="panel"><div id="panelBody"></div></dialog>
+<dialog id="search"><input id="term" aria-label="Search records" placeholder="Find a tool, rule or event…" autocomplete="off"><div id="matches"></div></dialog>
+</body></html>

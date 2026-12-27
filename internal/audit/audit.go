@@ -235,7 +235,12 @@ func verifyStream(path string, pub ed25519.PublicKey, visit func(Record) error) 
 		return err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return VisitVerified(f, pub, visit)
+}
+
+// VisitVerified streams the chain. Discard all results if verification fails.
+func VisitVerified(r io.Reader, pub ed25519.PublicKey, visit func(Record) error) error {
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 10<<20)
 	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
 		if atEOF && len(data) > 0 && !bytes.Contains(data, []byte{'\n'}) {

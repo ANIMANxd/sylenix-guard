@@ -13,6 +13,11 @@ decision loop: the same request produces the same decision every time.
 [v0.3.0 pilot results and limits](docs/V03_VALIDATION.md) ·
 [Limits](#security-model-and-limits)
 
+**Local console preview (source build).** Open a verified audit, review
+decisions and prepare a policy draft in your browser. Run
+`bin/sylenix-guard console` after building, or double-click
+`Guard Console.cmd` on Windows. See [setup and limits](docs/LOCAL_CONSOLE.md).
+
 ## Quick start: protected in under 5 minutes
 
 Works on macOS, Windows and Linux. Requires an existing **local stdio** server in
