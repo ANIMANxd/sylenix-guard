@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Phase 2 sidecar probes: isolation, bounds, strict JSON and plain decisions."""
+import hashlib
 import json
 import os
 import socket
@@ -160,9 +161,33 @@ def case_occupied_port():
               and b"panic:" not in result.stderr)
 
 
+def policy_fingerprint():
+    with tempfile.TemporaryDirectory() as state:
+        path = os.path.join(state, "reviewed policy (1).json")
+        data = b'{"version":1,"servers":{"crm":{"tools":{"read":{"class":"read_untrusted"}}}}}'
+        with open(path, "wb") as f:
+            f.write(data)
+        digest = hashlib.sha256(data).hexdigest()
+        extra = ["--state-dir", state, "--policy", path, "--name", "crm", "--policy-sha256", digest]
+        p, port = start(extra)
+        try:
+            status, out = post(port, "/v1/check", check_body("a", "s", "read"))
+            check("reviewed bytes accepted", status == 200 and out.get("decision") == "allow")
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+        with open(path, "ab") as f:
+            f.write(b" ")
+        for pin in (digest, "", "broken"):
+            result = subprocess.run([GUARD, "serve", *extra[:-1], pin], capture_output=True, timeout=5)
+            check("changed policy or invalid fingerprint refused before serving",
+                  result.returncode == 2 and b"fingerprint" in result.stderr)
+
+
 def main():
     if not os.path.exists(GUARD):
         sys.exit("build first")
+    policy_fingerprint()
     case_occupied_port()
     case_protected_alias()
     case_workflow_and_isolation()

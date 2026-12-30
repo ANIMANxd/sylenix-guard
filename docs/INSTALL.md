@@ -1,5 +1,8 @@
 # Installing Guard in MCP clients
 
+For the v0.4.0 console, [open the setup guide](LOCAL_CONSOLE.md). Read
+[upgrade and rollback instructions](V04_RELEASE.md) before replacing an installed binary.
+
 `sylenix-guard install` rewrites existing local stdio MCP server entries so the
 client starts Guard, and Guard starts the original server:
 
@@ -106,9 +109,8 @@ file, or prints command arguments or environment values. See
 
 ## Release artifacts and verification
 
-The **v0.1.1** release is published. The artifact names, checksums, signatures
-and manifests below describe its contents. The source-build instructions remain
-in the [README](../README.md#build-from-source-and-manual-setup).
+Use the exact version and assets from the published release you are verifying.
+The source-build instructions are in the [README](../README.md#build-from-source-and-manual-setup).
 
 Releases are built by GitHub Actions with GoReleaser only for tags matching
 `vX.Y.Z`. The workflow runs `make check` and the protocol self-test before the

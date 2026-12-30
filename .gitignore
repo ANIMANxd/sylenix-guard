@@ -17,3 +17,10 @@ video/
 # Local secrets written by `elevenlabs onboard`
 /.env.local
 /progress.md
+
+# Local planning, test reports and browser captures
+/PRODUCT.md
+/Sylenix-Intern-Guide-*.docx
+/docs/HERMES_REAL_AGENT_VALIDATION.md
+/docs/V04_CUSTOMER_JOURNEY_VALIDATION.md
+/docs/v04-customer-journey-evidence/

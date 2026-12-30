@@ -44,6 +44,14 @@ Choose the policy by how the tool actually writes data.
         class: write_high_impact
 ```
 
+For a Sidecar launch, `serve --policy FILE --policy-sha256 HEX` checks
+the exact file bytes before starting. A missing file, invalid SHA-256 digest
+or mismatch stops startup. This optional check does not verify the publisher.
+The [console handoff](LOCAL_CONSOLE.md#start-a-sidecar-from-a-reviewed-policy)
+generates this flag. When using a webhook, an explicitly supplied
+`--webhook-secret-file` must have a nonempty path. Omitting that flag
+retains the existing environment secret fallback.
+
 Validate the edited file and start with approvals disabled for testing.
 
 ```sh

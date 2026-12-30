@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v0.4.0 — 2026-12-30
+
+- Added experimental OpenClaw stdio wrapping and an optional local plugin for native tool decisions.
+- Added a loopback console for verified activity, session inspection,
+  security insights, policy drafts and simulation, and approval history.
+- Added reversible local MCP setup and named Hermes profile selection.
+- Added opt-in native workspace permissions for document reads, source
+  reads and new text notes. Native requests default to deny. Hermes
+  requires foreground consent. Claude Code and Cursor are experimental.
+- Tightened note path validation and improved the workspace permission
+  controls, approval guidance and decision status.
+- See [migration, rollback and validation](docs/V04_RELEASE.md).
+
 ## v0.3.0 — 2026-12-26
 
 - Sidecar restores active session restrictions from the verified local audit

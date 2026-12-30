@@ -3,9 +3,12 @@
 package sidecar
 
 import (
+	"context"
 	"encoding/json"
+	"github.com/ANIMANxd/sylenix-guard/internal/approval"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -145,5 +148,44 @@ func TestHealthShape(t *testing.T) {
 	}
 	if _, ok := out["state_dir"]; ok {
 		t.Fatal("health leaked a state path")
+	}
+}
+
+func TestApprovalAuditPair(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	w, err := audit.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := engine.New(engine.Config{Approval: "webhook", Tools: map[string]engine.ToolConfig{"pay": {Class: engine.WriteHighImpact}}}, nil)
+	if err := eng.SetSessionState("a", "s", true, false); err != nil {
+		t.Fatal(err)
+	}
+	sc, err := New(Config{Engine: eng, Audit: w, Approver: approval.DialogFunc(func(context.Context, approval.Request) (bool, string, error) { return false, "denied", nil })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(sc.Handler())
+	defer srv.Close()
+	const body = `{"agent_id":"a","session_id":"s","tool":"pay","arguments":{"id":"private-value"}}`
+	code, out := post(t, srv.URL+"/v1/check", body)
+	if code != 200 || out["rule"] != "APPROVAL_DENIED" {
+		t.Fatal(code, out)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, out = post(t, srv.URL+"/v1/check", body)
+	if code != 503 || out["rule"] != "AUDIT_UNAVAILABLE" {
+		t.Fatal(code, out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "private-value") {
+		t.Fatal("invalid audit")
+	}
+	var rows []audit.Record
+	err = audit.VisitVerified(strings.NewReader(string(data)), nil, func(r audit.Record) error { rows = append(rows, r); return nil })
+	if err != nil || len(rows) != 2 || rows[0]["event"] != "approval_requested" || rows[0]["approval_ref"] == nil || rows[0]["approval_ref"] != rows[1]["approval_ref"] || rows[1]["rule"] != "APPROVAL_DENIED" {
+		t.Fatal("missing verified approval pair", err)
 	}
 }

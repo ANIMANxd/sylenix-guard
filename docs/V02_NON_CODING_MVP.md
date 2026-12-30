@@ -9,8 +9,13 @@ implements it.
 
 **Post-v0.3 scope addition.** The operator may use a single-instance
 [local browser console](LOCAL_CONSOLE.md) to inspect verified audit events and
-prepare offline policy drafts. No fleet controls, remote access, direct
-configuration writes or browser approvals are included. The original v0.2
+prepare offline policy drafts. An explicit Connect or Disconnect may wrap
+or restore one existing local MCP server entry in supported client settings.
+Separately the operator may install or remove Guard's workspace-scoped
+pre-tool hook with opt-in document reads, source reads and new text notes for Hermes, Claude Code, Cursor or the opt-in OpenClaw plugin. Its coverage depends on
+host dispatch. The console cannot supply arbitrary hook commands.
+No general configuration editor, fleet controls, remote access or browser
+approvals are included. The original v0.2
 non-goals below remain the historical scope.
 
 **Product target:** headless, server-side autonomous business agents — support,

@@ -6,6 +6,7 @@ package sidecar
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -212,6 +213,7 @@ func (s *Server) check(w http.ResponseWriter, r *http.Request) {
 		Confidential: dec.Confidential,
 		Classes:      dec.Classes,
 	}
+	var approvalRef string
 	switch dec.Outcome {
 	case engine.Allow:
 		resp.Decision = "allow"
@@ -221,6 +223,19 @@ func (s *Server) check(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.Approver == nil {
 			resp.Decision, resp.Rule, resp.Reason = "deny", "APPROVAL_DENIED", "no approval channel configured"
 			break
+		}
+		if _, automatic := s.cfg.Approver.(approval.Deny); !automatic {
+			approvalRef = rand.Text()
+			channel := ""
+			switch s.cfg.Approver.(type) {
+			case *approval.Webhook:
+				channel = "webhook"
+
+			}
+			if err := s.record(map[string]any{"event": "approval_requested", "channel": channel, "approval_ref": approvalRef, "tool": req.Tool, "session_id": req.SessionID, "agent_id": req.AgentID, "rule": dec.Rule}); err != nil {
+				writeDecision(w, http.StatusServiceUnavailable, decisionResponse{Decision: "deny", Rule: "AUDIT_UNAVAILABLE"})
+				return
+			}
 		}
 		allowed, reason, err := s.approve(r.Context(), req, dec)
 		if err != nil || !allowed {
@@ -233,13 +248,19 @@ func (s *Server) check(w http.ResponseWriter, r *http.Request) {
 		resp.Decision, resp.Rule, resp.Reason = "allow", "APPROVAL_GRANTED", "approved"
 	}
 	if s.cfg.Mode != "observe" {
-		if err := s.record(map[string]any{
+		fields := map[string]any{
 			"event": "check", "agent_id": req.AgentID, "principal_id": req.PrincipalID,
 			"session_id": req.SessionID, "server": req.Server, "tool": req.Tool,
 			"decision": resp.Decision, "rule": resp.Rule, "tainted": resp.Tainted,
 			"confidential": resp.Confidential, "classes": resp.Classes,
 			"arg_keys": dec.ArgKeys,
-		}); err != nil {
+		}
+		if approvalRef != "" {
+			fields["approval_ref"] = approvalRef
+		} else if resp.Rule == "APPROVAL_DENIED" {
+			fields["channel"] = "deny"
+		}
+		if err := s.record(fields); err != nil {
 			writeDecision(w, http.StatusServiceUnavailable, decisionResponse{Decision: "deny", Rule: "AUDIT_UNAVAILABLE"})
 			return
 		}

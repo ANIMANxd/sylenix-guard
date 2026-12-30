@@ -107,7 +107,7 @@ const auditMinActive = 300 // below this, prompts/hour is not meaningful
 
 // version is the Guard build version. Release builds set it with
 // -ldflags "-X main.version=<tag>"; local builds keep this default.
-var version = "0.3.0"
+var version = "0.4.0"
 
 // commit is the source revision. Release builds set it with
 // -ldflags "-X main.commit=<sha>"; local builds fall back to VCS build info.
@@ -485,6 +485,7 @@ type Guard struct {
 	localStoredKeys   map[string]map[string]bool // per-tool exact top-level local recipient metadata keys
 	egressAllow       map[string]bool            // policy host allowlist
 	egressDeny        map[string]bool            // policy host denylist (wins over allow)
+	loadedDigest      string
 	policySource      string
 	policyVersion     int
 	policyPath        string
@@ -500,6 +501,7 @@ type Guard struct {
 	taintSince  time.Time
 	pending     map[string]pendingReq
 	pins        map[string]pinEntry
+	listedTools map[string]bool // audit first sight per process, including existing pins
 	quarantined map[string]string
 	grants      []grant // live time-bounded approvals
 
@@ -606,6 +608,10 @@ func main() {
 			os.Exit(runProxyCommand(os.Args[2:]))
 		case "serve":
 			os.Exit(runServeCommand(os.Args[2:]))
+		case "native-hook":
+			os.Exit(runNative(os.Args[2:], os.Stdin, os.Stdout))
+		case "integrate":
+			os.Exit(runIntegrate(os.Args[2:]))
 		case "console":
 			os.Exit(runConsole(os.Args[2:]))
 		case "audit":
@@ -739,6 +745,7 @@ func main() {
 		g.event("session_key_weak", map[string]any{"reason": "start time unavailable"})
 	}
 	g.sessionTainted()
+	stopReport := g.publishRuntime("stdio", 0)
 	g.startTeamPoller()
 	control, controlErr := startGuardControl(g)
 	if controlErr != nil {
@@ -750,6 +757,7 @@ func main() {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sig
+		stopReport()
 		control.stop()
 		_ = cmd.Process.Kill()
 		os.Exit(1)
@@ -838,6 +846,7 @@ func main() {
 			code = ee.ExitCode() // -1 means the guard killed the server; report 1
 		}
 	}
+	stopReport()
 	control.stop()
 	g.event("exit", map[string]any{"code": code})
 	os.Exit(code)
@@ -1081,7 +1090,7 @@ func prepareGuard(opts guardOptions) (*Guard, error) {
 		return g, nil
 	}
 
-	pf, source, resolvedPath, err := loadPolicyForRun(opts.PolicyPath, visited["policy"], stateDir, name, nameExplicit, g.verifyKey)
+	pf, source, resolvedPath, err := loadPolicyForRun(opts.PolicyPath, visited["policy"], stateDir, name, nameExplicit, g.verifyKey, &g.loadedDigest)
 	if err != nil {
 		g.event("policy_invalid", map[string]any{"source": source, "reason": err.Error()})
 		_ = chain.Close()
@@ -1452,6 +1461,7 @@ func runProxyCommand(args []string) int {
 		return 1
 	}
 	defer func() { _ = ln.Close() }()
+	defer g.publishRuntime("http", runtimePort(ln))()
 
 	control, controlErr := startGuardControl(g)
 	if controlErr != nil {
@@ -2527,7 +2537,7 @@ func reviewText(s string) string {
 // loadPolicyForRun resolves --policy, then <state-dir>/policy.yaml, then the
 // built-in defaults. A policy that exists but cannot be read or parsed is a
 // startup error; the guard never silently falls back to a weaker policy.
-func loadPolicyForRun(explicitPath string, explicit bool, stateDir, serverName string, nameExplicit bool, verifyKey ed25519.PublicKey) (*policyFile, string, string, error) {
+func loadPolicyForRun(explicitPath string, explicit bool, stateDir, serverName string, nameExplicit bool, verifyKey ed25519.PublicKey, digest *string) (*policyFile, string, string, error) {
 	var data []byte
 	var pathUsed, source string
 	if explicit {
@@ -2566,6 +2576,7 @@ func loadPolicyForRun(explicitPath string, explicit bool, stateDir, serverName s
 	if err := validatePolicyServerEntry(pf, serverName, nameExplicit); err != nil {
 		return nil, source, pathUsed, fmt.Errorf("policy %s: %w", pathUsed, err)
 	}
+	*digest = policyFingerprint(data)
 	return pf, source, pathUsed, nil
 }
 
@@ -3730,7 +3741,7 @@ func validatePolicy(pf *policyFile) error {
 		}
 		pf.Profile = profile
 	}
-	if pf.Approval != "" && pf.Approval != "deny" && pf.Approval != "dialog" {
+	if pf.Approval != "" && pf.Approval != "deny" && pf.Approval != "dialog" && pf.Approval != "webhook" {
 		return fmt.Errorf("approval must be deny, dialog or webhook")
 	}
 	for i, entry := range pf.Allowlist {
@@ -4285,7 +4296,7 @@ func printPolicyDeprecationNotes(visited map[string]bool, explicitPath, source s
 	}
 	note("readonly", "servers.<name>.tools.<tool>.class: read")
 	note("trust", "servers.<name>.tools.<tool>.trust: true")
-	note("approve", "approval: deny|dialog")
+	note("approve", "approval: deny|dialog|webhook")
 	note("allow-write-under", "servers.<name>.tools.<tool>.allow_paths")
 	note("no-spotlight", "spotlight: false")
 }
@@ -6219,8 +6230,10 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 				}
 				if pol.approve == "dialog" || pol.approve == "webhook" {
 					scope := scopeDir(scan.paths)
+					ref := rand.Text()
+					g.event("approval_requested", map[string]any{"tool": name, "approval_ref": ref, "channel": pol.approve})
 					decision, note := g.askApproval(pol, name, args, scan, origin, grantScopeNote(name, scope, scan.protected, len(scan.paths)))
-					g.event("approval", map[string]any{"tool": name, "granted": decision != "deny", "decision": decision, "class": class, "note": note, "arg_keys": argKeys(args)})
+					g.event("approval", map[string]any{"approval_ref": ref, "channel": pol.approve, "tool": name, "granted": decision != "deny", "decision": decision, "class": class, "note": note, "arg_keys": argKeys(args)})
 					if decision == "grant" {
 						var files []string
 						if scan.protected {
@@ -6335,8 +6348,10 @@ func (g *Guard) fromHost(line []byte) (forward []byte, reply []byte) {
 	}
 	if pol.approve == "dialog" || pol.approve == "webhook" {
 		scope := scopeDir(scan.paths)
+		ref := rand.Text()
+		g.event("approval_requested", map[string]any{"tool": name, "approval_ref": ref, "channel": pol.approve})
 		decision, note := g.askApproval(pol, name, args, scan, origin, grantScopeNote(name, scope, scan.protected, len(scan.paths)))
-		g.event("approval", map[string]any{"tool": name, "granted": decision != "deny", "decision": decision, "class": class, "note": note, "arg_keys": argKeys(args)})
+		g.event("approval", map[string]any{"approval_ref": ref, "channel": pol.approve, "tool": name, "granted": decision != "deny", "decision": decision, "class": class, "note": note, "arg_keys": argKeys(args)})
 		if decision == "grant" {
 			var files []string
 			if scan.protected {
@@ -7190,6 +7205,17 @@ func (g *Guard) inspectDefinitions(kind, nameKey string, raw json.RawMessage, li
 			continue
 		}
 		delete(g.quarantined, key)
+		// A pin can outlive its original audit. Record the first listing of
+		// an unchanged tool too, without implying approval or execution.
+		if kind == "tool" && !g.listedTools[name] {
+			if g.listedTools == nil {
+				g.listedTools = make(map[string]bool)
+			}
+			g.listedTools[name] = true
+			if seen {
+				events = append(events, pinEvent{kind: "tool_listed", name: name})
+			}
+		}
 		if !seen {
 			g.pins[key] = pinEntry{Kind: kind, Name: name, Description: description, SHA256: h}
 			changed = true

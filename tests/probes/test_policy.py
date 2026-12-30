@@ -169,6 +169,12 @@ servers:
         p = run_guard(["policy", "validate", direct])
         check("direct server->tool shape validates", p.returncode == 0, p.stderr)
 
+        channel = os.path.join(d, "channel.yaml")
+        for name, valid in (("webhook", True), ("unknown", False)):
+            write(channel, "version: 1\napproval: " + name + "\n")
+            p = run_guard(["policy", "validate", channel])
+            check("approval channel " + name, (p.returncode == 0) == valid, p.stderr)
+
         allow = os.path.join(d, "allow.yaml")
         write(allow, """version: 1
 allowlist_enforced: true

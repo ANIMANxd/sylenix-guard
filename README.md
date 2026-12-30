@@ -13,10 +13,19 @@ decision loop: the same request produces the same decision every time.
 [v0.3.0 pilot results and limits](docs/V03_VALIDATION.md) ·
 [Limits](#security-model-and-limits)
 
-**Local console preview (source build).** Open a verified audit, review
-decisions and prepare a policy draft in your browser. Run
-`bin/sylenix-guard console` after building, or double-click
-`Guard Console.cmd` on Windows. See [setup and limits](docs/LOCAL_CONSOLE.md).
+**Local console · v0.4.0.** Explore verified session timelines,
+compare policy versions and export a reviewed draft in your browser. Run
+`sylenix-guard console` from an installed binary. Windows source builds also
+include `Guard Console.cmd` in the repository root.
+[Native workspace permissions](docs/LOCAL_CONSOLE.md#connect-one-agent)
+start with all actions denied. Hermes 1.1.2 was tested on Windows and
+requires per-profile consent. OpenClaw, Claude Code and Cursor hooks are experimental.
+Use absolute paths. A host that skips a hook can still execute the action.
+Native protection blocks MCP calls that reach it. For MCP
+workflows, select **Connect agent** to wrap one MCP server or integrate a
+custom dispatcher through the Sidecar. Guard discovers tools from MCP
+listings that pass through it. Custom agents can import a names-only
+registry. See [setup and limits](docs/LOCAL_CONSOLE.md).
 
 ## Quick start: protected in under 5 minutes
 
@@ -80,7 +89,7 @@ sylenix-guard --version
 ```
 
 Release binaries print their release tag; a local `make build` from this tree
-prints `sylenix-guard 0.3.0 (<commit>, <go version>)`.
+prints `sylenix-guard 0.4.0 (<commit>, <go version>)`.
 
 Checksums, Cosign verification and SBOMs are in [`docs/INSTALL.md`](docs/INSTALL.md).
 
@@ -221,7 +230,7 @@ that report before quoting the numbers: one model, small samples, temperature 0
 is not a seed, and stdio only for the model runs.
 
 **Limits up front.** Guard is a policy boundary on one MCP connection, not a
-sandbox and not a compliance certification. It cannot see host built-in tools,
+sandbox and not a compliance certification. The MCP proxy cannot see host built-in tools,
 attachments or pasted text, does not make the model trustworthy, and cannot stop
 an action inside a live grant or a mis-listed read-only tool. Taint is shared
 only inside one client session when wrappers use the same `SYLENIX_SESSION`;

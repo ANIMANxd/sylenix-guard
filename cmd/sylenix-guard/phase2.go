@@ -35,6 +35,7 @@ func runServeCommand(args []string) int {
 	listen := fs.String("listen", "127.0.0.1:7070", "loopback address for the sidecar")
 	socket := fs.String("socket", "", "Unix socket path (non-Windows)")
 	policyPath := fs.String("policy", "", "policy file (default: <state-dir>/policy.yaml)")
+	pin := fs.String("policy-sha256", "", "require this exact SHA-256 digest of the policy file before startup")
 	stateDir := fs.String("state-dir", "", "state directory (default ~/.sylenix)")
 	name := fs.String("name", "", "server entry to load from the policy")
 	approve := fs.String("approve", "deny", "approval channel: deny | webhook")
@@ -78,7 +79,21 @@ func runServeCommand(args []string) int {
 	if polPath == "" {
 		polPath = filepath.Join(state, "policy.yaml")
 	}
-	pol, err := policy.LoadFile(polPath)
+	data, err := os.ReadFile(polPath)
+	var pol *policy.Policy
+	if visited["policy-sha256"] {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sylenix-guard serve: cannot read selected policy file. Check the filename and working directory")
+			return 2
+		}
+		pol, err = parsePinnedSidecarPolicy(data, *pin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sylenix-guard serve:", err)
+			return 2
+		}
+	} else if err == nil {
+		pol, err = policy.Parse(data)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sylenix-guard serve: policy %s: %v\n", cleanForDialog(polPath, 200), err)
 		return 2
@@ -88,36 +103,13 @@ func runServeCommand(args []string) int {
 		fmt.Fprintln(os.Stderr, "sylenix-guard serve:", err)
 		return 2
 	}
-	cfg := engine.Config{
-		Version:        pol.Version,
-		Approval:       pol.Approval,
-		TrustMetadata:  srv.TrustMetadata,
-		Tools:          map[string]engine.ToolConfig{},
-		SensitivePaths: append([]string(nil), pol.SensitivePaths...),
-		MaxSessions:    *maxSessions,
-		SessionIdleTTL: *sessionTTL,
-		Observe:        *mode == "observe",
-	}
-	if cfg.Approval == "" {
-		cfg.Approval = "deny"
-	}
+	cfg := sidecarConfig(pol, srv)
+	cfg.MaxSessions = *maxSessions
+	cfg.SessionIdleTTL = *sessionTTL
+	cfg.Observe = *mode == "observe"
 	if visited["approve"] {
 		cfg.Approval = *approve
 	}
-	if pol.Egress != nil {
-		cfg.EgressAllow = append([]string(nil), pol.Egress.AllowHosts...)
-		cfg.EgressDeny = append([]string(nil), pol.Egress.DenyHosts...)
-	}
-	for tname, tool := range srv.Tools {
-		cfg.Tools[tname] = engine.ToolConfig{
-			Class:           engine.NormalizeClass(tool.Class),
-			Trust:           tool.Trust,
-			AllowPaths:      append([]string(nil), tool.AllowPaths...),
-			PathKeys:        append([]string(nil), tool.PathKeys...),
-			LocalStoredKeys: append([]string(nil), tool.LocalStoredKeys...),
-		}
-	}
-
 	var auditWriter *audit.Writer
 	var auditKeyValue ed25519.PrivateKey
 	if *auditKey != "" {
@@ -141,6 +133,10 @@ func runServeCommand(args []string) int {
 
 	var approver approval.Approver = approval.Deny{}
 	if *approve == "webhook" {
+		if visited["webhook-secret-file"] && strings.TrimSpace(*webhookSecret) == "" {
+			fmt.Fprintln(os.Stderr, "sylenix-guard serve: provide a non-empty --webhook-secret-file path")
+			return 2
+		}
 		if strings.TrimSpace(*webhookURL) == "" {
 			fmt.Fprintln(os.Stderr, "sylenix-guard serve: --approve webhook needs --webhook-url")
 			return 2
@@ -199,6 +195,7 @@ func runServeCommand(args []string) int {
 		return 1
 	}
 	defer ln.Close()
+	defer publishRuntime(state, serverName, runtimePolicy{"sidecar", policyFingerprint(data), *mode, *approve, runtimePort(ln)})()
 	if *mode == "observe" {
 		alert("observe mode: live calls are not blocked")
 	}
@@ -525,4 +522,48 @@ func (g *Guard) recordObserveResult(tool string) {
 	tainted, _ := g.taintState()
 	_, _ = eng.Ingest(engine.Result{AgentID: "guard", SessionID: g.sessionKey, Server: g.name, Tool: tool})
 	_ = eng.SetSessionState("guard", g.sessionKey, tainted, false)
+}
+
+func sidecarConfig(pol *policy.Policy, srv policy.Server) engine.Config {
+	cfg := engine.Config{
+		Version:        pol.Version,
+		Approval:       pol.Approval,
+		TrustMetadata:  srv.TrustMetadata,
+		Tools:          map[string]engine.ToolConfig{},
+		SensitivePaths: append([]string(nil), pol.SensitivePaths...),
+	}
+	if cfg.Approval == "" {
+		cfg.Approval = "deny"
+	}
+	if pol.Egress != nil {
+		cfg.EgressAllow = append([]string(nil), pol.Egress.AllowHosts...)
+		cfg.EgressDeny = append([]string(nil), pol.Egress.DenyHosts...)
+	}
+	for tname, tool := range srv.Tools {
+		cfg.Tools[tname] = engine.ToolConfig{
+			Class:           engine.NormalizeClass(tool.Class),
+			Trust:           tool.Trust,
+			AllowPaths:      append([]string(nil), tool.AllowPaths...),
+			PathKeys:        append([]string(nil), tool.PathKeys...),
+			LocalStoredKeys: append([]string(nil), tool.LocalStoredKeys...),
+		}
+	}
+
+	return cfg
+}
+
+// Parse the same bytes that were checked, even if the file is replaced.
+func parsePinnedSidecarPolicy(data []byte, expected string) (*policy.Policy, error) {
+	if len(expected) != sha256.Size*2 {
+		return nil, fmt.Errorf("invalid --policy-sha256 fingerprint")
+	}
+	sum := sha256.Sum256(data)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), expected) {
+		return nil, fmt.Errorf("policy fingerprint mismatch. Check the selected file before launching")
+	}
+	pol, err := policy.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Sidecar policy file")
+	}
+	return pol, nil
 }

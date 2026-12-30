@@ -5,6 +5,16 @@
 <title>Sylenix Guard · Local console</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/style.css">
+<script defer src="/settings.js"></script>
+<script defer src="/launch.js"></script>
+<script defer src="/integrations.js"></script>
+<script defer src="/onboarding.js"></script>
+<script defer src="/connect.js"></script>
+<script defer src="/monitor.js"></script>
+<script defer src="/actions.js"></script>
+<script defer src="/workspace.js"></script>
+<script defer src="/insights.js"></script>
+<script defer src="/replay.js"></script>
 <script defer src="/app.js"></script>
 </head><body>
 <aside id="rail">
@@ -16,14 +26,23 @@
   <span>Sylenix Guard</span>
 </div>
 <button id="find" data-icon="search">Search <kbd>Ctrl K</kbd></button>
-<nav><small>Workspace</small>
+<nav><small>Operations</small>
 <button data-page="Overview" data-icon="grid">Overview</button>
-<button data-page="Decisions" data-icon="pulse">Decisions</button>
-<button data-page="Tool access" data-icon="tools">Tool access</button>
+<button data-page="Session explorer" data-icon="layers">Session explorer</button>
+<button data-page="Security insights" data-icon="insight">Security insights</button>
+<button data-page="Approvals" data-icon="shield">Approvals</button>
+<small>Policy</small>
+<button data-page="Tool access" data-icon="box">Tool access</button>
+<button data-page="Policy editor" data-icon="write">Policy editor</button>
+<button data-page="Policy simulator" data-icon="play">Policy simulator</button>
+<button data-page="Policy history" data-icon="history">Policy history</button>
+<small>Workspace</small>
+<button data-page="Setup" data-icon="plug">Connect agent</button>
+<button data-page="Settings" data-icon="settings">Settings</button>
+<small>Evidence</small>
+<button data-page="Live monitor" data-icon="pulse">Live monitor</button>
+<button data-page="Decisions" data-icon="fork">Decisions</button>
 <button data-page="Audit trail" data-icon="list">Audit trail</button>
-<button data-page="Policy editor" data-icon="tools">Policy editor</button>
-<button data-page="Setup" data-icon="monitor">Setup</button>
-<small>Quick filters</small>
 <button data-page="Blocked calls" data-icon="block">Blocked calls <span class="count"></span></button>
 <button data-page="After untrusted input" data-icon="layers">After untrusted input</button>
 </nav>
@@ -32,21 +51,37 @@
 </aside>
 <main>
 <div id="bar"><button id="menu" data-icon="sidebar" aria-label="Toggle sidebar"></button><span class="slash">/</span><span id="crumb">Overview</span><div class="grow"></div><button id="source" data-icon="box"><span id="status" role="status">Connecting…</span></button>
-<button id="open">Open audit</button><input id="audit" hidden type="file" accept=".jsonl,.ndjson"><button id="theme" data-icon="moon" aria-label="Toggle theme"></button></div>
+<button id="join" aria-label="Connect agent" data-icon="plug">Connect agent</button><button id="open">Open audit</button><input id="audit" hidden type="file" accept=".jsonl,.ndjson"><button id="theme" data-icon="moon" aria-label="Toggle theme"></button></div>
 <div class="sheet">
 <p id="notice" role="alert" hidden></p>
+<section id="runtimeSummary" hidden></section>
 <div id="view" hidden></div><div id="activity" hidden>
+<section id="firstRun" hidden>
+ <div><small>Getting started</small><h2>Connect your first agent</h2><p>Use your app’s tool settings or connect from Python or TypeScript. The email activity below is an example.</p></div>
+ <button id="startHere">Connect agent <i data-icon="arrow"></i></button>
+ <button id="hideIntro" aria-label="Dismiss introduction" data-icon="x"></button>
+</section>
 <header><div><h1 id="heading"></h1><p id="subtitle"></p></div><button id="primary"></button></header>
-<section id="map">
-<div class="legend"><span data-icon="flow">Decision path</span><button id="expand" aria-label="Expand decision path" data-icon="expand"></button></div>
-<div id="graph"><svg class="wires" viewBox="0 0 1000 240" preserveAspectRatio="none" aria-hidden="true"><path class="wire" d="M240 120H360 M590 120H710 M590 120H603C658 120 637 38.4 692 38.4H710"/><path class="wire stop" d="M590 120H603C658 120 637 201.6 692 201.6H710"/></svg>
-</div>
+<section id="monitor" hidden>
+ <div class="watchline"><strong id="watchState" role="status"></strong><span id="watchTime"></span><span id="lastRecord"></span></div>
+ <div id="sessions"></div>
+</section>
+<div id="desk" hidden><section id="map">
+<div class="legend"><span>Agent environment</span><div class="switcher"><button id="mapMode" aria-pressed="true">Map</button><button id="lineMode" aria-pressed="false">Timeline</button></div><button id="expand" aria-label="Expand decision path" data-icon="expand"></button></div>
+<small id="mapContext"></small><div id="graph"><svg class="wires" viewBox="0 0 1000 240" preserveAspectRatio="none" aria-hidden="true"></svg>
+</div><div id="callLine" hidden></div><div id="mapKey"></div>
+</section><section id="decisionPane" class="inspector"></section><button id="followUp"></button></div>
+<section id="playback" aria-label="Recorded decisions" hidden>
+<button id="playTrace" title="Replay recorded decisions in order"></button>
+<div id="traceSteps" role="group" aria-label="Decisions, oldest first"></div>
+<small id="tracePosition"></small>
+<button id="inspectTrace" title="Inspect selected decision"></button>
 </section>
 <section id="feed">
 <div class="controls"><h2 id="feedName"></h2><small id="amount"></small><div class="grow"></div>
 <button data-icon="search" id="look" aria-label="Search events"></button><button data-icon="filter" id="filter">Filter</button>
 <div id="options" hidden></div></div>
-<div id="applied"></div>
+<div id="decisionTabs" hidden></div><div id="applied"></div>
 <div id="rows"></div>
 </section>
 </div></div></main>
@@ -56,5 +91,5 @@
 <div class="actions"><button id="resume" hidden>Follow file</button><button id="verify" hidden>Verify again</button><button id="choose">Open audit</button></div>
 </div></dialog>
 <dialog id="panel"><div id="panelBody"></div></dialog>
-<dialog id="search"><input id="term" aria-label="Search records" placeholder="Find a tool, rule or event…" autocomplete="off"><div id="matches"></div></dialog>
+<dialog id="search"><input id="term" aria-label="Find pages and records" placeholder="Jump to a page or find a tool, rule or event…" autocomplete="off"><div id="matches"></div></dialog>
 </body></html>
